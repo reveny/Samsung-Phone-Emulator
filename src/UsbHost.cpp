@@ -61,6 +61,11 @@ static Types::U32 retainedPort = 0;
 static constexpr int CABLE_NO_REQUEST = 0;
 static constexpr int CABLE_ATTACH = 1;
 static constexpr int CABLE_DETACH = 2;
+#ifdef MSG_NOSIGNAL
+static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+static constexpr int SEND_FLAGS = 0;
+#endif
 
 static std::atomic<int> cableRequest{ CABLE_NO_REQUEST };
 
@@ -138,7 +143,7 @@ static int OpenListener(Types::U32 port)
     }
 
     const int flags = ::fcntl(handle, F_GETFL, 0);
-    ::fcntl(handle, F_SETFL, flags | O_NONBLOCK);
+    if (flags >= 0) ::fcntl(handle, F_SETFL, flags | O_NONBLOCK);
 
     return handle;
 }
@@ -182,8 +187,10 @@ static void AnnounceToServer()
     if (handle < 0) return;
 
     int local = handle;
+#ifdef SO_NOSIGPIPE
     const int enabled = 1;
     ::setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
 
     sockaddr_in address;
     std::memset(&address, 0, sizeof(address));
@@ -200,12 +207,17 @@ static void AnnounceToServer()
     char request[64];
     char message[80];
     const int requestLength = std::snprintf(request, sizeof(request), "%s%u", UsbHost::EMULATOR_REGISTRATION, bridge.port);
-    const int messageLength = std::snprintf(message, sizeof(message), "%04x%s", requestLength, request);
 
-    if (messageLength > 0 && ::send(handle, message, static_cast<size_t>(messageLength), 0) == messageLength)
+    if (requestLength > 0 && static_cast<size_t>(requestLength) < sizeof(request))
     {
-        LOG_INFO(Log::Category::Device, "usbhost: announced tcp %u to the adb server as emulator-%u", bridge.port,
-                 bridge.port - 1);
+        const int messageLength = std::snprintf(message, sizeof(message), "%04x%s", requestLength, request);
+
+        if (messageLength > 0 && static_cast<size_t>(messageLength) < sizeof(message) &&
+            ::send(handle, message, static_cast<size_t>(messageLength), SEND_FLAGS) == messageLength)
+        {
+            LOG_INFO(Log::Category::Device, "usbhost: announced tcp %u to the adb server as emulator-%u", bridge.port,
+                     bridge.port - 1);
+        }
     }
 
     CloseSocket(local);
@@ -280,10 +292,10 @@ static void StepControl()
 
                 if (result != Dwc3::Packet::Ok) return;
 
-                const Types::U32 room = UsbHost::CONTROL_BUFFER_BYTES - state.controlLength;
+                const Types::U32 room = state.controlLength < UsbHost::CONTROL_BUFFER_BYTES ? UsbHost::CONTROL_BUFFER_BYTES - state.controlLength : 0;
                 const Types::U32 copy = length < room ? length : room;
 
-                std::memcpy(state.controlBuffer + state.controlLength, packet, copy);
+                if (copy != 0) std::memcpy(state.controlBuffer + state.controlLength, packet, copy);
                 state.controlLength += copy;
 
                 if (length < Dwc3::CONTROL_MAX_PACKET || state.controlLength >= state.controlExpected)
@@ -294,7 +306,15 @@ static void StepControl()
                 continue;
             }
 
-            const Types::U32 left = state.controlExpected - state.controlLength;
+            if (state.controlLength >= state.controlExpected || state.controlLength >= UsbHost::CONTROL_BUFFER_BYTES)
+            {
+                state.controlState = static_cast<Types::U32>(UsbHost::ControlState::Status);
+                continue;
+            }
+
+            Types::U32 left = state.controlExpected - state.controlLength;
+            const Types::U32 bufferLeft = UsbHost::CONTROL_BUFFER_BYTES - state.controlLength;
+            if (left > bufferLeft) left = bufferLeft;
             const Types::U32 count = left < Dwc3::CONTROL_MAX_PACKET ? left : Dwc3::CONTROL_MAX_PACKET;
             const Dwc3::Packet result = Dwc3::OutPacket(0, state.controlBuffer + state.controlLength, count);
 
@@ -358,7 +378,7 @@ bool UsbHost::ParseConfiguration(const Types::U8* bytes, Types::U32 length, Type
     adbInterface = 0;
     configurationValue = 0;
 
-    if (length < 9 || bytes[1] != UsbHost::DESCRIPTOR_CONFIGURATION) return false;
+    if (!bytes || length < 9 || bytes[1] != UsbHost::DESCRIPTOR_CONFIGURATION) return false;
 
     configurationValue = bytes[5];
 
@@ -499,7 +519,8 @@ static void ServiceEnumeration()
         return;
     }
 
-    const bool timedOut = Clock::HostNanos() - state.controlStarted > UsbHost::CONTROL_TIMEOUT_NS;
+    const Types::U64 now = Clock::HostNanos();
+    const bool timedOut = now >= state.controlStarted && now - state.controlStarted > UsbHost::CONTROL_TIMEOUT_NS;
 
     if (control != UsbHost::ControlState::Stalled && !timedOut) return;
 
@@ -557,10 +578,16 @@ static void DropHost()
     bridge.fromDeviceCount = 0;
     bridge.announced = 0;
 
-    const Types::U32 owed = bridge.transferLeft + bridge.payloadNext;
+    const Types::U64 owed = Types::U64(bridge.transferLeft) + bridge.payloadNext;
 
-    std::memset(bridge.toDevice, 0, owed);
-    bridge.toDeviceCount = owed;
+    if (owed > UsbHost::TCP_BUFFER_BYTES)
+    {
+        ResetBridge();
+        return;
+    }
+
+    std::memset(bridge.toDevice, 0, static_cast<size_t>(owed));
+    bridge.toDeviceCount = static_cast<Types::U32>(owed);
 }
 
 static void AcceptConnection()
@@ -579,11 +606,13 @@ static void AcceptConnection()
     }
 
     const int enabled = 1;
+#ifdef SO_NOSIGPIPE
     ::setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
     ::setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
 
     const int flags = ::fcntl(accepted, F_GETFL, 0);
-    ::fcntl(accepted, F_SETFL, flags | O_NONBLOCK);
+    if (flags >= 0) ::fcntl(accepted, F_SETFL, flags | O_NONBLOCK);
 
     CloseSocket(bridge.pending);
     bridge.pending = accepted;
@@ -639,7 +668,15 @@ static void ReceiveFromHost()
         return;
     }
 
-    if (received < 0) return;
+    if (received < 0)
+    {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        {
+            LOG_INFO(Log::Category::Device, "usbhost: adb host connection lost");
+            DropHost();
+        }
+        return;
+    }
 
     bridge.toDeviceCount += static_cast<Types::U32>(received);
 }
@@ -740,11 +777,11 @@ static void SendToHost()
         return;
     }
 
-    const ssize_t sent = ::send(bridge.connection, bridge.fromDevice, bridge.fromDeviceCount, 0);
+    const ssize_t sent = ::send(bridge.connection, bridge.fromDevice, bridge.fromDeviceCount, SEND_FLAGS);
 
     if (sent < 0)
     {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
 
         LOG_INFO(Log::Category::Device, "usbhost: adb host connection lost");
         DropHost();
@@ -961,6 +998,7 @@ bool UsbHost::RestoreState(const UsbHost::SavedState& saved)
     if (saved.stage > static_cast<Types::U32>(UsbHost::Stage::Failed)) return false;
     if (saved.controlState > static_cast<Types::U32>(UsbHost::ControlState::Stalled)) return false;
     if (saved.controlLength > UsbHost::CONTROL_BUFFER_BYTES || saved.adbIn >= Dwc3::ENDPOINT_COUNT) return false;
+    if (saved.controlExpected > UsbHost::CONTROL_BUFFER_BYTES || saved.configurationLength > UsbHost::CONTROL_BUFFER_BYTES) return false;
     if (saved.adbOut >= Dwc3::ENDPOINT_COUNT) return false;
     if (!Dwc3::RestoreState(saved.controller)) return false;
 

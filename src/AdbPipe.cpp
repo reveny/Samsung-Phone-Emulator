@@ -497,7 +497,7 @@ namespace
         }
 
         const int flags = ::fcntl(handle, F_GETFL, 0);
-        ::fcntl(handle, F_SETFL, flags | O_NONBLOCK);
+        if (flags >= 0) ::fcntl(handle, F_SETFL, flags | O_NONBLOCK);
 
         return handle;
     }
@@ -510,11 +510,13 @@ namespace
 
         if (accepted < 0) return;
 
+#ifdef SO_NOSIGPIPE
         const int enabled = 1;
         ::setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
 
         const int flags = ::fcntl(accepted, F_GETFL, 0);
-        ::fcntl(accepted, F_SETFL, flags | O_NONBLOCK);
+        if (flags >= 0) ::fcntl(accepted, F_SETFL, flags | O_NONBLOCK);
 
         int nodelay = 1;
         ::setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -550,7 +552,11 @@ namespace
             return;
         }
 
-        if (received < 0) return;
+        if (received < 0)
+        {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) DropConnection(port);
+            return;
+        }
 
         Acquire();
 
@@ -565,6 +571,11 @@ namespace
 
     void ServiceTransmit(Types::U32 port)
     {
+#ifdef MSG_NOSIGNAL
+        constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+        constexpr int SEND_FLAGS = 0;
+#endif
         const int handle = runtime.connections[port].load(std::memory_order_acquire);
 
         Types::U8 buffer[TRANSFER_CHUNK_BYTES];
@@ -589,15 +600,17 @@ namespace
 
         Types::U32 offset = 0;
 
-        while (offset < count)
+        while (offset < count && workerRunning.load(std::memory_order_acquire))
         {
-            const ssize_t sent = ::send(handle, buffer + offset, count - offset, 0);
+            const ssize_t sent = ::send(handle, buffer + offset, count - offset, SEND_FLAGS);
 
             if (sent > 0)
             {
                 offset += static_cast<Types::U32>(sent);
                 continue;
             }
+
+            if (sent < 0 && errno == EINTR) continue;
 
             if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
             {
@@ -606,7 +619,14 @@ namespace
                 waiter.events = POLLOUT;
                 waiter.revents = 0;
 
-                ::poll(&waiter, 1, POLL_TIMEOUT_MILLISECONDS);
+                const int ready = ::poll(&waiter, 1, POLL_TIMEOUT_MILLISECONDS);
+
+                if ((ready < 0 && errno != EINTR) || (ready > 0 && (waiter.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0))
+                {
+                    DropConnection(port);
+                    return;
+                }
+
                 continue;
             }
 
@@ -664,13 +684,14 @@ namespace
                 {
                     const short revents = waiters[connectionIndex[port]].revents;
 
+                    if ((revents & POLLIN) != 0)
+                    {
+                        ServiceReceive(port);
+                    }
+
                     if ((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0)
                     {
                         DropConnection(port);
-                    }
-                    else if ((revents & POLLIN) != 0)
-                    {
-                        ServiceReceive(port);
                     }
                 }
 
@@ -709,13 +730,28 @@ namespace
 
         if (descriptor < 0) return;
 
-        const ssize_t read = ::read(descriptor, hostKey, AdbPipe::ADB_KEY_MAX_BYTES);
+        Types::U32 total = 0;
+
+        while (total < AdbPipe::ADB_KEY_MAX_BYTES)
+        {
+            const ssize_t read = ::read(descriptor, hostKey + total, AdbPipe::ADB_KEY_MAX_BYTES - total);
+
+            if (read > 0)
+            {
+                total += static_cast<Types::U32>(read);
+                continue;
+            }
+
+            if (read < 0 && errno == EINTR) continue;
+
+            break;
+        }
 
         ::close(descriptor);
 
-        if (read <= 0) return;
+        if (total == 0) return;
 
-        hostKeyLength = static_cast<Types::U32>(read);
+        hostKeyLength = total;
         hostKey[hostKeyLength] = 0;
     }
 
@@ -748,18 +784,24 @@ namespace
     Types::U32 EmitCpioEntry(Types::U8* destination, Types::U32 capacity, Types::U32 offset, const char* name, Types::U32 mode,
                              Types::U32 inode, const Types::U8* body, Types::U32 bodyLength)
     {
-        const Types::U32 nameLength = static_cast<Types::U32>(std::strlen(name)) + 1;
-        const Types::U32 headerSpan = AlignUpTo4(AdbPipe::CPIO_HEADER_BYTES + nameLength);
-        const Types::U32 bodySpan = AlignUpTo4(bodyLength);
+        if (!destination || !name || (bodyLength != 0 && !body)) return 0;
 
-        if (offset + headerSpan + bodySpan > capacity) return 0;
+        const size_t nameLength = std::strlen(name) + 1;
+
+        if (nameLength > ~Types::U32(0) - AdbPipe::CPIO_HEADER_BYTES - 3 || bodyLength > ~Types::U32(0) - 3) return 0;
+
+        const Types::U32 headerSpan = AlignUpTo4(AdbPipe::CPIO_HEADER_BYTES + static_cast<Types::U32>(nameLength));
+        const Types::U32 bodySpan = AlignUpTo4(bodyLength);
+        const Types::U64 total = Types::U64(headerSpan) + bodySpan;
+
+        if (offset > capacity || total > capacity - offset) return 0;
 
         Types::U8* entry = destination + offset;
 
         std::memset(entry, 0, headerSpan + bodySpan);
         std::memcpy(entry, AdbPipe::CPIO_MAGIC, 6);
 
-        const Types::U32 fields[13] = { inode, mode, 0, 0, 1, 0, bodyLength, 0, 0, 0, 0, nameLength, 0 };
+        const Types::U32 fields[13] = { inode, mode, 0, 0, 1, 0, bodyLength, 0, 0, 0, 0, static_cast<Types::U32>(nameLength), 0 };
 
         for (Types::U32 index = 0; index < 13; ++index)
         {
@@ -862,10 +904,10 @@ bool AdbPipe::HostKeyPath(char* destination, Types::U32 capacity)
 
     if (!home || home[0] == 0) return false;
 
-    const Types::U32 homeLength = static_cast<Types::U32>(std::strlen(home));
-    const Types::U32 tailLength = static_cast<Types::U32>(std::strlen(AdbPipe::HOST_KEY_RELATIVE_PATH));
+    const size_t homeLength = std::strlen(home);
+    const size_t tailLength = std::strlen(AdbPipe::HOST_KEY_RELATIVE_PATH);
 
-    if (homeLength + tailLength + 1 > capacity) return false;
+    if (homeLength > capacity || tailLength >= capacity - homeLength) return false;
 
     std::memcpy(destination, home, homeLength);
     std::memcpy(destination + homeLength, AdbPipe::HOST_KEY_RELATIVE_PATH, tailLength + 1);
@@ -1201,19 +1243,31 @@ Types::U64 AdbPipe::BytesToGuest(Types::U32 port)
 {
     if (!ValidPort(port)) return 0;
 
-    return runtime.ports[port].bytesToGuest;
+    Acquire();
+    const Types::U64 count = runtime.ports[port].bytesToGuest;
+    Release();
+
+    return count;
 }
 
 Types::U64 AdbPipe::BytesFromGuest(Types::U32 port)
 {
     if (!ValidPort(port)) return 0;
 
-    return runtime.ports[port].bytesFromGuest;
+    Acquire();
+    const Types::U64 count = runtime.ports[port].bytesFromGuest;
+    Release();
+
+    return count;
 }
 
 Types::U32 AdbPipe::BootstrapInjections()
 {
-    return runtime.bootstrapInjections;
+    Acquire();
+    const Types::U32 count = runtime.bootstrapInjections;
+    Release();
+
+    return count;
 }
 
 const char* AdbPipe::BootstrapCommand()

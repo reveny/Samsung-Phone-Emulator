@@ -16,6 +16,7 @@
 #include "UsbHost.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +32,14 @@
 static constexpr int POLL_INTERVAL_MS = 50;
 static constexpr int SOCKET_BACKLOG = 4;
 static constexpr Types::U32 READ_CHUNK_BYTES = 256;
+static constexpr size_t MAX_PENDING_BYTES = 65536;
+static constexpr size_t MAX_CLIENTS = 64;
+static constexpr Types::U32 PAUSE_SLICE_MS = 50;
+#ifdef MSG_NOSIGNAL
+static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+static constexpr int SEND_FLAGS = 0;
+#endif
 static constexpr Types::U32 TOUCH_RANGE = 4095;
 static constexpr Types::U32 SCREEN_WIDTH = 1080;
 static constexpr Types::U32 SCREEN_HEIGHT = Mdss::DCS_PANEL_HEIGHT;
@@ -81,7 +90,12 @@ static Types::U64 dumpSize = 0;
 
 static void Pause(Types::U32 milliseconds)
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+    while (milliseconds > 0 && running.load())
+    {
+        const Types::U32 slice = milliseconds < PAUSE_SLICE_MS ? milliseconds : PAUSE_SLICE_MS;
+        std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+        milliseconds -= slice;
+    }
 }
 
 static Types::U32 ScaleX(int x)
@@ -111,11 +125,13 @@ static void Swipe(int fromX, int fromY, int toX, int toY, Types::U32 millisecond
 
     Touch(fromX, fromY, true);
 
-    for (Types::U32 step = 1; step <= steps; ++step)
+    for (Types::U32 step = 1; step <= steps && running.load(); ++step)
     {
         Pause(SWIPE_STEP_MS);
-        Touch(fromX + (toX - fromX) * static_cast<int>(step) / static_cast<int>(steps),
-              fromY + (toY - fromY) * static_cast<int>(step) / static_cast<int>(steps), true);
+        if (!running.load()) break;
+        const int x = static_cast<int>(Types::I64(fromX) + (Types::I64(toX) - fromX) * step / steps);
+        const int y = static_cast<int>(Types::I64(fromY) + (Types::I64(toY) - fromY) * step / steps);
+        Touch(x, y, true);
     }
 
     Touch(toX, toY, false);
@@ -253,7 +269,7 @@ static std::string Execute(const char* line, std::string& output)
         return "";
     }
 
-    if (std::sscanf(line, "hold %d %d %d", &a, &b, &c) == 3)
+    if (std::sscanf(line, "hold %d %d %d", &a, &b, &c) == 3 && c > 0)
     {
         Touch(a, b, true);
         Pause(static_cast<Types::U32>(c));
@@ -358,7 +374,22 @@ static void Run(const std::string& line, int reply)
 
     const std::string answer = error.empty() ? (output.empty() ? "" : output + "\n") + "ok\n" : "error: " + error + "\n";
 
-    send(reply, answer.data(), answer.size(), 0);
+    size_t sent = 0;
+
+    while (sent < answer.size())
+    {
+        const ssize_t result = send(reply, answer.data() + sent, answer.size() - sent, SEND_FLAGS);
+
+        if (result > 0)
+        {
+            sent += static_cast<size_t>(result);
+            continue;
+        }
+
+        if (result < 0 && errno == EINTR) continue;
+
+        break;
+    }
 }
 
 static bool Consume(int source, std::string& pending, int reply)
@@ -366,13 +397,20 @@ static bool Consume(int source, std::string& pending, int reply)
     char buffer[READ_CHUNK_BYTES];
     const ssize_t length = read(source, buffer, sizeof(buffer));
 
-    if (length <= 0) return false;
+    if (length < 0) return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+    if (length == 0) return false;
+
+    if (pending.size() + static_cast<size_t>(length) > MAX_PENDING_BYTES)
+    {
+        pending.clear();
+        return false;
+    }
 
     pending.append(buffer, static_cast<size_t>(length));
 
     size_t end = pending.find('\n');
 
-    while (end != std::string::npos)
+    while (end != std::string::npos && running.load())
     {
         std::string line = pending.substr(0, end);
 
@@ -391,7 +429,7 @@ static bool Listen(const char* path)
 {
     sockaddr_un address = {};
 
-    if (std::strlen(path) >= sizeof(address.sun_path)) return false;
+    if (!path || path[0] == 0 || std::strlen(path) >= sizeof(address.sun_path)) return false;
 
     address.sun_family = AF_UNIX;
     std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
@@ -420,11 +458,19 @@ static void Accept()
 
     if (client < 0) return;
 
+    if (clients.size() >= MAX_CLIENTS)
+    {
+        close(client);
+        return;
+    }
+
     fcntl(client, F_SETFD, FD_CLOEXEC);
 
+#ifdef SO_NOSIGPIPE
     int quiet = 1;
 
     setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &quiet, sizeof(quiet));
+#endif
     clients.push_back({ client, std::string() });
 }
 
@@ -472,20 +518,23 @@ static void Pump()
 
 bool ControlInput::Start(const char* fifoPath, const char* socketPath, Types::U64 ramBase, Types::U64 ramSize)
 {
-    if (running.load() || (!fifoPath && !socketPath)) return false;
+    const bool hasFifo = fifoPath && fifoPath[0] != 0;
+    const bool hasSocket = socketPath && socketPath[0] != 0;
+
+    if (running.load() || (!hasFifo && !hasSocket)) return false;
 
     dumpBase = ramBase;
     dumpSize = ramSize;
     FrameStats::Reset();
 
-    if (fifoPath)
+    if (hasFifo)
     {
         descriptor = open(fifoPath, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 
         if (descriptor < 0) return false;
     }
 
-    if (socketPath && !Listen(socketPath))
+    if (hasSocket && !Listen(socketPath))
     {
         if (descriptor >= 0) close(descriptor);
         descriptor = -1;

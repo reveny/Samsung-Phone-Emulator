@@ -194,11 +194,15 @@ static void TlvSegment(const Types::U8* segment, Types::U8 length)
     {
         for (Types::U32 index = 0; index < length; ++index)
         {
-            if (state.tlvReceived + index < Qca6490::NVM_IMAGE_BYTES) state.nvmImage[state.tlvReceived + index] = segment[index];
+            if (state.tlvReceived < Qca6490::NVM_IMAGE_BYTES && index < Qca6490::NVM_IMAGE_BYTES - state.tlvReceived)
+            {
+                state.nvmImage[state.tlvReceived + index] = segment[index];
+            }
         }
     }
 
-    state.tlvReceived += length;
+    if (state.tlvReceived <= ~Types::U32(0) - length) state.tlvReceived += length;
+    else state.tlvReceived = ~Types::U32(0);
     ++state.tlvSegments;
 
     const bool last = state.tlvReceived >= state.tlvTotal;
@@ -257,7 +261,9 @@ static void EdlPatchCommand(const Types::U8* parameters, Types::U8 length)
             return;
         case Qca6490::EDL_BUILD_INFO:
             {
-                const Types::U32 labelLength = static_cast<Types::U32>(std::strlen(Qca6490::BUILD_LABEL));
+                size_t rawLength = std::strlen(Qca6490::BUILD_LABEL);
+                if (rawLength > sizeof(reply) - 3) rawLength = sizeof(reply) - 3;
+                const Types::U32 labelLength = static_cast<Types::U32>(rawLength);
 
                 reply[1] = Qca6490::EDL_BUILD_INFO;
                 reply[2] = static_cast<Types::U8>(labelLength);
@@ -428,7 +434,15 @@ static void ReceiveByte(Types::U8 value)
 
     if (parse == Qca6490::ParseState::Discard)
     {
-        if (--state.discardRemaining == 0) state.parseState = static_cast<Types::U32>(Qca6490::ParseState::Idle);
+        if (state.discardRemaining == 0 || --state.discardRemaining == 0) state.parseState = static_cast<Types::U32>(Qca6490::ParseState::Idle);
+        return;
+    }
+
+    if (state.received >= Qca6490::PACKET_BYTES)
+    {
+        state.parseState = static_cast<Types::U32>(Qca6490::ParseState::Idle);
+        state.received = 0;
+        ++state.droppedBytes;
         return;
     }
 
@@ -460,7 +474,7 @@ static void ReceiveByte(Types::U8 value)
         return;
     }
 
-    if (state.received == state.expected) PacketComplete();
+    if (state.received >= state.expected) PacketComplete();
 }
 
 static void DriveSwitchControl(bool level)
@@ -577,7 +591,7 @@ bool Qca6490::Powered()
 
 void Qca6490::ReceiveFromHost(const Types::U8* bytes, Types::U32 length)
 {
-    if (state.powered == 0) return;
+    if (state.powered == 0 || (!bytes && length != 0)) return;
 
     for (Types::U32 index = 0; index < length; ++index) ReceiveByte(bytes[index]);
 }
@@ -589,6 +603,8 @@ Types::U32 Qca6490::PendingToHost()
 
 Types::U32 Qca6490::TakeToHost(Types::U8* bytes, Types::U32 capacity)
 {
+    if (!bytes || capacity == 0) return 0;
+
     const Types::U32 taken = RingPop(state.ready, bytes, capacity);
 
     if (taken != 0) state.idleSinceNanos = Now();
@@ -612,13 +628,14 @@ void Qca6490::PollAt(Types::U64 nowNanos)
         const bool idle = state.ready.count == 0 && state.held.count == 0;
         const Qca6490::TxState tx = static_cast<Qca6490::TxState>(state.txState);
 
-        if (state.ibsActive != 0 && tx == Qca6490::TxState::Awake && idle && nowNanos - state.idleSinceNanos >= Qca6490::IBS_IDLE_NANOS)
+        if (state.ibsActive != 0 && tx == Qca6490::TxState::Awake && idle && nowNanos >= state.idleSinceNanos &&
+            nowNanos - state.idleSinceNanos >= Qca6490::IBS_IDLE_NANOS)
         {
             state.txState = static_cast<Types::U32>(Qca6490::TxState::Asleep);
             SendIbs(Qca6490::IBS_SLEEP_IND);
         }
 
-        if (tx == Qca6490::TxState::WaitingForAck && state.ready.count == 0 &&
+        if (tx == Qca6490::TxState::WaitingForAck && state.ready.count == 0 && nowNanos >= state.wakeSentNanos &&
             nowNanos - state.wakeSentNanos >= Qca6490::IBS_WAKE_RETRANSMIT_NANOS)
         {
             state.wakeSentNanos = nowNanos;
@@ -636,6 +653,8 @@ const Qca6490::State& Qca6490::Current()
 
 void Qca6490::SetBdAddr(const Types::U8* address)
 {
+    if (!address) return;
+
     std::memcpy(state.hci.bdAddr, address, 6);
 }
 
@@ -647,10 +666,34 @@ void Qca6490::SaveState(Qca6490::SavedState& saved)
 
 bool Qca6490::RestoreState(const Qca6490::SavedState& saved)
 {
+    if (saved.controller.ready.head >= Qca6490::OUTPUT_BYTES || saved.controller.held.head >= Qca6490::OUTPUT_BYTES) return false;
     if (saved.controller.ready.count > Qca6490::OUTPUT_BYTES || saved.controller.held.count > Qca6490::OUTPUT_BYTES) return false;
+    if (saved.controller.parseState > static_cast<Types::U32>(Qca6490::ParseState::Discard)) return false;
+    if (saved.controller.txState > static_cast<Types::U32>(Qca6490::TxState::Asleep)) return false;
     if (saved.controller.received > Qca6490::PACKET_BYTES) return false;
 
+    const Qca6490::ParseState parse = static_cast<Qca6490::ParseState>(saved.controller.parseState);
+
+    if (parse == Qca6490::ParseState::Header &&
+        (saved.controller.headerBytes == 0 || saved.controller.headerBytes > 4 || saved.controller.received >= saved.controller.headerBytes))
+    {
+        return false;
+    }
+
+    if (parse == Qca6490::ParseState::Payload &&
+        (saved.controller.expected > Qca6490::PACKET_BYTES || saved.controller.received >= saved.controller.expected))
+    {
+        return false;
+    }
+
+    const Qca6490::State previous = state;
     state = saved.controller;
 
-    return HsUart::RestoreState(saved.uart);
+    if (!HsUart::RestoreState(saved.uart))
+    {
+        state = previous;
+        return false;
+    }
+
+    return true;
 }

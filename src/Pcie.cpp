@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 namespace
 {
@@ -135,7 +136,7 @@ namespace
         SetConfig(CFG_COMMAND, 0x00100000, 0x000007FF);
         SetConfig(0x08, (endpoint.classCode << 8) | endpoint.revision, 0);
         SetConfig(0x0C, 0, 0x0000FFFF);
-        SetConfig(CFG_BAR0, 0x4, static_cast<Types::U32>(~(endpoint.barBytes - 1)) & 0xFFFFFFF0);
+        SetConfig(CFG_BAR0, 0x4, endpoint.barBytes != 0 ? (static_cast<Types::U32>(~(endpoint.barBytes - 1)) & 0xFFFFFFF0) : 0);
         SetConfig(CFG_BAR1, 0, 0xFFFFFFFF);
         SetConfig(0x2C, (Types::U32(endpoint.subsystemId) << 16) | endpoint.subsystemVendorId, 0);
         SetConfig(0x34, CFG_PM, 0);
@@ -310,7 +311,10 @@ namespace
             return Extract(gRc->elbi[elbi / 4], offset, size);
         }
 
-        if (aligned >= Pcie::IATU_OFFSET) return Extract(gRc->iatu[(aligned - Pcie::IATU_OFFSET) / 4], offset, size);
+        if (aligned >= Pcie::IATU_OFFSET && aligned - Pcie::IATU_OFFSET < sizeof(gRc->iatu))
+        {
+            return Extract(gRc->iatu[(aligned - Pcie::IATU_OFFSET) / 4], offset, size);
+        }
 
         return 0;
     }
@@ -340,7 +344,7 @@ namespace
             return;
         }
 
-        if (aligned >= Pcie::IATU_OFFSET)
+        if (aligned >= Pcie::IATU_OFFSET && aligned - Pcie::IATU_OFFSET < sizeof(rc.iatu))
         {
             const Types::U64 index = (aligned - Pcie::IATU_OFFSET) / 4;
             rc.iatu[index] = Merge(rc.iatu[index], offset, value, size);
@@ -354,6 +358,7 @@ namespace
         const Types::U64 aligned = offset & ~3ull;
         const Rc& rc = *gRc;
 
+        if (aligned >= Pcie::PARF_SIZE) return 0;
         if (aligned == PARF_INT_ALL_STATUS || aligned == PARF_INT_ALL_CLEAR) return 0;
         if (aligned == PARF_INT_ALL_2_STATUS || aligned == PARF_INT_ALL_2_CLEAR) return 0;
         if (aligned == PARF_PM_STTS) return Extract(rc.pmeTurnOff ? PARF_PM_ENTER_L23 : 0, offset, size);
@@ -372,6 +377,7 @@ namespace
         status = Types::Status::Ok;
 
         const Types::U64 aligned = offset & ~3ull;
+        if (aligned >= Pcie::PARF_SIZE) return;
         Rc& rc = *gRc;
         const Types::U32 merged = Merge(rc.parf[aligned / 4], offset, value, size);
 
@@ -399,7 +405,7 @@ namespace
 
         const Types::U64 aligned = offset & ~3ull;
 
-        if (aligned == PHY_STATUS) return 0;
+        if (aligned >= Pcie::PHY_SIZE || aligned == PHY_STATUS) return 0;
 
         return Extract(gRc->phy[aligned / 4], offset, size);
     }
@@ -409,20 +415,25 @@ namespace
         status = Types::Status::Ok;
 
         const Types::U64 aligned = offset & ~3ull;
+        if (aligned >= Pcie::PHY_SIZE) return;
         gRc->phy[aligned / 4] = Merge(gRc->phy[aligned / 4], offset, value, size);
     }
 
     Types::U64 RcMhiRead(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
     {
         status = Types::Status::Ok;
-        return Extract(gRc->rcMhi[(offset & ~3ull) / 4], offset, size);
+        const Types::U64 aligned = offset & ~3ull;
+        if (aligned >= Pcie::RC_MHI_SIZE) return 0;
+        return Extract(gRc->rcMhi[aligned / 4], offset, size);
     }
 
     void RcMhiWrite(void* context, Types::U64 offset, Types::U64 value, Types::AccessSize size, Types::Status& status)
     {
         status = Types::Status::Ok;
 
-        const Types::U64 index = (offset & ~3ull) / 4;
+        const Types::U64 aligned = offset & ~3ull;
+        if (aligned >= Pcie::RC_MHI_SIZE) return;
+        const Types::U64 index = aligned / 4;
         gRc->rcMhi[index] = Merge(gRc->rcMhi[index], offset, value, size);
     }
 
@@ -453,7 +464,7 @@ namespace
 
         const Types::U64 base = Pcie::BarAddress();
 
-        if (base == 0 || address < base || address >= base + rc.endpoint.barBytes) return false;
+        if (base == 0 || rc.endpoint.barBytes == 0 || address < base || address - base >= rc.endpoint.barBytes) return false;
 
         offset = address - base;
         return true;
@@ -466,6 +477,7 @@ namespace
         Types::U64 barOffset = 0;
 
         if (!BarHit(Pcie::MEM_BASE + offset, barOffset)) return size == Types::AccessSize::Doubleword ? ~0ull : Mask(size);
+        if (!gRc->endpoint.read) return size == Types::AccessSize::Doubleword ? ~0ull : Mask(size);
 
         ++gRc->stats.barReads;
         return gRc->endpoint.read(gRc->endpoint.context, barOffset, size);
@@ -478,6 +490,7 @@ namespace
         Types::U64 barOffset = 0;
 
         if (!BarHit(Pcie::MEM_BASE + offset, barOffset)) return;
+        if (!gRc->endpoint.write) return;
 
         ++gRc->stats.barWrites;
         gRc->endpoint.write(gRc->endpoint.context, barOffset, value, size);
@@ -528,7 +541,12 @@ Types::Status Pcie::Initialise()
     {
         const Types::Status status = RegisterRegion(region.base, region.size, region.read, region.write, region.name);
 
-        if (!Types::IsOk(status)) return status;
+        if (!Types::IsOk(status))
+        {
+            delete gRc;
+            gRc = nullptr;
+            return status;
+        }
     }
 
     gRc->dbi[0x03C / 4] = 0x00000100;
@@ -568,7 +586,8 @@ Types::U32 Pcie::MsiVectorCount()
 {
     if (!MsiEnabled()) return 0;
 
-    return 1u << (((gRc->config[CFG_MSI / 4] >> 16) & MSI_CONTROL_MME_MASK) >> MSI_CONTROL_MME_SHIFT);
+    const Types::U32 count = 1u << (((gRc->config[CFG_MSI / 4] >> 16) & MSI_CONTROL_MME_MASK) >> MSI_CONTROL_MME_SHIFT);
+    return count > MSI_VECTORS ? MSI_VECTORS : count;
 }
 
 void Pcie::RaiseMsi(Types::U32 vector)
@@ -647,6 +666,8 @@ Pcie::Stats Pcie::Snapshot()
 
 void Pcie::SaveState(std::vector<Types::U8>& blob)
 {
+    if (!gRc) return;
+
     const Rc& rc = *gRc;
 
     StateBlob::Put(blob, rc.parf, sizeof(rc.parf));
@@ -663,21 +684,27 @@ void Pcie::SaveState(std::vector<Types::U8>& blob)
 
 bool Pcie::RestoreState(StateBlob::Cursor& cursor)
 {
-    Rc& rc = *gRc;
+    if (!gRc) return false;
 
-    StateBlob::Get(cursor, rc.parf, sizeof(rc.parf));
-    StateBlob::Get(cursor, rc.phy, sizeof(rc.phy));
-    StateBlob::Get(cursor, rc.rcMhi, sizeof(rc.rcMhi));
-    StateBlob::Get(cursor, rc.dbi, sizeof(rc.dbi));
-    StateBlob::Get(cursor, rc.elbi, sizeof(rc.elbi));
-    StateBlob::Get(cursor, rc.iatu, sizeof(rc.iatu));
-    StateBlob::Get(cursor, rc.config, sizeof(rc.config));
-    StateBlob::Get(cursor, rc.writable, sizeof(rc.writable));
-    rc.pendingMsi = StateBlob::GetU32(cursor);
+    auto loaded = std::make_unique<Rc>(*gRc);
+
+    StateBlob::Get(cursor, loaded->parf, sizeof(loaded->parf));
+    StateBlob::Get(cursor, loaded->phy, sizeof(loaded->phy));
+    StateBlob::Get(cursor, loaded->rcMhi, sizeof(loaded->rcMhi));
+    StateBlob::Get(cursor, loaded->dbi, sizeof(loaded->dbi));
+    StateBlob::Get(cursor, loaded->elbi, sizeof(loaded->elbi));
+    StateBlob::Get(cursor, loaded->iatu, sizeof(loaded->iatu));
+    StateBlob::Get(cursor, loaded->config, sizeof(loaded->config));
+    StateBlob::Get(cursor, loaded->writable, sizeof(loaded->writable));
+    loaded->pendingMsi = StateBlob::GetU32(cursor);
 
     const Types::U32 flags = StateBlob::GetU32(cursor);
 
-    rc.pmeTurnOff = (flags & 1u) != 0;
-    rc.linkReported = (flags & 2u) != 0;
-    return !cursor.failed;
+    loaded->pmeTurnOff = (flags & 1u) != 0;
+    loaded->linkReported = (flags & 2u) != 0;
+
+    if (cursor.failed) return false;
+
+    *gRc = *loaded;
+    return true;
 }

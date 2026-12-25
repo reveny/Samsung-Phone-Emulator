@@ -32,6 +32,7 @@ namespace
     constexpr Types::U32 PRINT_CONTROL_MASKS = 0x20;
     constexpr Types::U32 PRINT_CONTROL_IN_USE = 0x170;
     constexpr Types::U32 PRINT_CONTROL_CATEGORIES = 0x9F;
+    constexpr Types::U64 MAX_SAVED_REGISTERS = 65536;
 
     struct Chip
     {
@@ -76,9 +77,13 @@ namespace
 
     void EnableHostDebug(const char* name, const char* description, Types::U32 mask)
     {
+        if (!name || !description) return;
+
         Types::U8 pattern[16 + 64] = {};
         const size_t nameLength = std::strlen(name);
         const size_t descriptionLength = std::strlen(description);
+
+        if (nameLength > 16 || descriptionLength >= 64) return;
 
         std::memcpy(pattern, name, nameLength);
         std::memcpy(pattern + 16, description, descriptionLength);
@@ -104,7 +109,7 @@ namespace
 
                 Types::U8* match = static_cast<Types::U8*>(found);
 
-                if (match >= host + 8)
+                if (match >= host + 8 && static_cast<size_t>((host + size) - (match - 8)) >= 0x5C + sizeof(mask))
                 {
                     std::memcpy(match - 8 + 0x5C, &mask, sizeof(mask));
                     LOG_INFO(Log::Category::Device, "wlan: host debug mask for %s set at 0x%llx", name,
@@ -119,6 +124,8 @@ namespace
 
     void EnableHostCategories(const char* list)
     {
+        if (!list) return;
+
         Types::U8 pattern[PRINT_CONTROL_NAME_BYTES] = {};
         std::memcpy(pattern, PRINT_CONTROL_NAME, std::strlen(PRINT_CONTROL_NAME));
 
@@ -399,6 +406,8 @@ void Wlan::Poll()
 
 void Wlan::SaveState(std::vector<Types::U8>& state)
 {
+    if (!gChip) return;
+
     StateBlob::PutU32(state, STATE_VERSION);
     Pcie::SaveState(state);
     Mhi::SaveState(state);
@@ -427,6 +436,8 @@ void Wlan::SaveState(std::vector<Types::U8>& state)
 
 bool Wlan::RestoreState(const Types::U8* state, Types::U64 length)
 {
+    if (!gChip) return false;
+
     StateBlob::Cursor cursor = StateBlob::Open(state, length);
 
     const Types::U32 version = StateBlob::GetU32(cursor);
@@ -435,30 +446,42 @@ bool Wlan::RestoreState(const Types::U8* state, Types::U64 length)
     if (!Pcie::RestoreState(cursor) || !Mhi::RestoreState(cursor) || !Qrtr::RestoreState(cursor)) return false;
     if (!WlanFw::RestoreState(cursor)) return false;
 
-    gChip->linkUp = StateBlob::GetU32(cursor) != 0;
-    gChip->registers.clear();
-
+    const bool linkUp = StateBlob::GetU32(cursor) != 0;
     const Types::U64 count = StateBlob::GetU64(cursor);
+
+    if (cursor.failed || count > MAX_SAVED_REGISTERS || count > static_cast<Types::U64>(cursor.end - cursor.position) / 12) return false;
+
+    std::unordered_map<Types::U64, Types::U32> registers;
 
     for (Types::U64 index = 0; index < count && !cursor.failed; ++index)
     {
         const Types::U64 offset = StateBlob::GetU64(cursor);
-        gChip->registers[offset] = StateBlob::GetU32(cursor);
+        registers[offset] = StateBlob::GetU32(cursor);
     }
 
-    gChip->targetRegisters.clear();
-
     const Types::U64 targetCount = StateBlob::GetU64(cursor);
+
+    if (cursor.failed || targetCount > MAX_SAVED_REGISTERS || targetCount > static_cast<Types::U64>(cursor.end - cursor.position) / 8)
+    {
+        return false;
+    }
+
+    std::unordered_map<Types::U32, Types::U32> targetRegisters;
 
     for (Types::U64 index = 0; index < targetCount && !cursor.failed; ++index)
     {
         const Types::U32 address = StateBlob::GetU32(cursor);
-        gChip->targetRegisters[address] = StateBlob::GetU32(cursor);
+        targetRegisters[address] = StateBlob::GetU32(cursor);
     }
 
     if (cursor.failed || !WlanCe::RestoreState(cursor)) return false;
-    if (version == STATE_VERSION) return WlanDp::RestoreState(cursor);
+    if (version == STATE_VERSION && !WlanDp::RestoreState(cursor)) return false;
 
-    WlanDp::Reset(TargetRegister, SignalMsi, nullptr);
+    gChip->linkUp = linkUp;
+    gChip->registers = std::move(registers);
+    gChip->targetRegisters = std::move(targetRegisters);
+
+    if (version != STATE_VERSION) WlanDp::Reset(TargetRegister, SignalMsi, nullptr);
+
     return true;
 }

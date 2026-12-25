@@ -214,16 +214,24 @@ static void FlushLocked()
     state.txLineLength = 0;
 }
 
+static bool InterruptPendingFor(Types::U32 mIrqStatus, Types::U32 mIrqEnable, Types::U32 sIrqStatus, Types::U32 sIrqEnable,
+                                Types::U32 txWatermark)
+{
+    const Types::U32 mainStatus = mIrqStatus | (txWatermark != 0 ? Uart::M_TX_FIFO_WATERMARK_EN : 0u);
+    return ((mainStatus & mIrqEnable) != 0) || ((sIrqStatus & sIrqEnable) != 0);
+}
+
 static void UpdateInterruptLocked()
 {
-    const Types::U32 mainStatus = state.mIrqStatus | (state.txWatermark != 0 ? Uart::M_TX_FIFO_WATERMARK_EN : 0u);
-    const bool pending = ((mainStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
+    const bool pending = InterruptPendingFor(state.mIrqStatus, state.mIrqEnable, state.sIrqStatus, state.sIrqEnable, state.txWatermark);
 
     if (interruptLine != Irq::INVALID_LINE) Irq::SetLevel(interruptLine, pending);
 }
 
 static void EmitByteLocked(Types::U8 value)
 {
+    if (state.txLineLength >= Uart::TX_LINE_BUFFER_BYTES) FlushLocked();
+
     state.txLine[state.txLineLength] = static_cast<char>(value);
     ++state.txLineLength;
     ++state.bytesTransmitted;
@@ -687,7 +695,7 @@ void Uart::SaveState(Uart::SavedState& saved)
     saved.rxCount = state.rxCount;
     saved.txLineLength = state.txLineLength;
 
-    const bool pending = ((state.mIrqStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
+    const bool pending = InterruptPendingFor(state.mIrqStatus, state.mIrqEnable, state.sIrqStatus, state.sIrqEnable, state.txWatermark);
 
     saved.interruptLevel = pending ? 1u : 0u;
 
@@ -706,9 +714,19 @@ bool Uart::RestoreState(const Uart::SavedState& saved)
     if (saved.rxHead >= Uart::RX_FIFO_DEPTH_BYTES) return false;
     if (saved.rxTail >= Uart::RX_FIFO_DEPTH_BYTES) return false;
     if (saved.rxCount > Uart::RX_FIFO_DEPTH_BYTES) return false;
-    if (saved.txLineLength > Uart::TX_LINE_BUFFER_BYTES) return false;
+    if (saved.txLineLength >= Uart::TX_LINE_BUFFER_BYTES) return false;
 
     AcquireGuard();
+
+    const bool pending = InterruptPendingFor(saved.mIrqStatus, saved.mIrqEnable, saved.sIrqStatus, saved.sIrqEnable, saved.txWatermark);
+    const bool line = interruptLine != Irq::INVALID_LINE && Irq::CurrentLevel(interruptLine);
+    const bool agreed = interruptLine == Irq::INVALID_LINE || line == pending;
+
+    if (!agreed || pending != (saved.interruptLevel != 0))
+    {
+        ReleaseGuard();
+        return false;
+    }
 
     state.bytesTransmitted = saved.bytesTransmitted;
     state.geniStatus = saved.geniStatus;
@@ -738,11 +756,7 @@ bool Uart::RestoreState(const Uart::SavedState& saved)
         state.txLine[index] = static_cast<char>(saved.txLine[index]);
     }
 
-    const bool pending = ((state.mIrqStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
-    const bool line = interruptLine != Irq::INVALID_LINE && Irq::CurrentLevel(interruptLine);
-    const bool agreed = interruptLine == Irq::INVALID_LINE || line == pending;
-
     ReleaseGuard();
 
-    return agreed && pending == (saved.interruptLevel != 0);
+    return true;
 }

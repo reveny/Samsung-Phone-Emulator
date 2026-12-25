@@ -57,6 +57,11 @@ namespace
     constexpr int TCP_CLOSING_SECONDS = 60;
     constexpr int UDP_IDLE_SECONDS = 120;
     constexpr int PING_IDLE_SECONDS = 30;
+    constexpr Types::U32 MIN_SEGMENT_BYTES = 64;
+    constexpr Types::U32 MAX_SOCKET_BURST = 64;
+    constexpr size_t MAX_TCP_FLOWS = 512;
+    constexpr size_t MAX_UDP_FLOWS = 256;
+    constexpr size_t MAX_PING_FLOWS = 64;
     constexpr Types::U32 MAX_QUEUED_FRAMES = 8192;
     constexpr Types::U16 DHCP_SERVER_PORT = 67;
     constexpr Types::U16 DHCP_CLIENT_PORT = 68;
@@ -154,20 +159,31 @@ namespace
         std::vector<std::unique_ptr<TcpFlow>> tcpFlows;
         std::vector<std::unique_ptr<UdpFlow>> udpFlows;
         std::vector<std::unique_ptr<PingFlow>> pingFlows;
-        Types::U8 guestMac[NetStack::MAC_BYTES];
-        bool guestMacKnown;
-        Types::U16 ipIdentifier;
-        Types::U32 dnsAddress;
-        int wakeRead;
-        int wakeWrite;
-        NetStack::FrameNotify notify;
-        void* notifyContext;
-        NetStack::Stats stats;
+        Types::U8 guestMac[NetStack::MAC_BYTES] = {};
+        bool guestMacKnown = false;
+        Types::U16 ipIdentifier = 0;
+        Types::U32 dnsAddress = 0;
+        int wakeRead = -1;
+        int wakeWrite = -1;
+        NetStack::FrameNotify notify = nullptr;
+        void* notifyContext = nullptr;
+        NetStack::Stats stats = {};
+
+        ~Runtime();
     };
 
+    std::mutex gLifecycleMutex;
+    std::mutex gRuntimeMutex;
+    std::shared_ptr<Runtime> gActiveRuntime;
     Runtime* gRuntime = nullptr;
     std::thread* gWorker = nullptr;
     std::atomic<bool> gRunning{false};
+
+    std::shared_ptr<Runtime> AcquireRuntime()
+    {
+        std::lock_guard<std::mutex> lock(gRuntimeMutex);
+        return gActiveRuntime;
+    }
 
     Types::U16 Read16(const Types::U8* bytes)
     {
@@ -235,6 +251,16 @@ namespace
         socket = -1;
     }
 
+    Runtime::~Runtime()
+    {
+        for (auto& flow : tcpFlows) CloseSocket(flow->socket);
+        for (auto& flow : udpFlows) CloseSocket(flow->socket);
+        for (auto& flow : pingFlows) CloseSocket(flow->socket);
+
+        CloseSocket(wakeRead);
+        CloseSocket(wakeWrite);
+    }
+
     bool MakeNonBlocking(int socket)
     {
         const int flags = fcntl(socket, F_GETFL, 0);
@@ -288,11 +314,17 @@ namespace
         return result;
     }
 
-    void Wake()
+    void WakeRuntime(const Runtime& runtime)
     {
         const Types::U8 token = 1;
 
-        if (write(gRuntime->wakeWrite, &token, 1) < 0) return;
+        if (runtime.wakeWrite >= 0 && write(runtime.wakeWrite, &token, 1) < 0) return;
+    }
+
+    void IncrementStat(Types::U64& field)
+    {
+        std::lock_guard<std::mutex> lock(gRuntime->queueMutex);
+        ++field;
     }
 
     void Deliver(std::vector<Types::U8>&& frame)
@@ -424,14 +456,15 @@ namespace
     void SendAck(TcpFlow& flow)
     {
         flow.advertisedWindow = ReceiveWindow(flow);
-        SendTcp(flow, flow.sendUnacked + flow.sentBytes + (flow.finSent ? 1 : 0), TCP_ACK, nullptr, 0);
+        SendTcp(flow, flow.sendUnacked + flow.sentBytes + (flow.finSent && !flow.finAcked ? 1u : 0u), TCP_ACK, nullptr, 0);
     }
 
     void PumpToGuest(TcpFlow& flow, TimePoint now)
     {
         if (flow.state != TcpState::Established) return;
 
-        const Types::U32 mss = flow.guestMss < SEGMENT_BYTES ? flow.guestMss : SEGMENT_BYTES;
+        const Types::U32 clampedMss = flow.guestMss < MIN_SEGMENT_BYTES ? MIN_SEGMENT_BYTES : flow.guestMss;
+        const Types::U32 mss = clampedMss < SEGMENT_BYTES ? clampedMss : SEGMENT_BYTES;
         const Types::U32 pending = static_cast<Types::U32>(flow.toGuest.size());
         bool sent = false;
 
@@ -444,6 +477,7 @@ namespace
 
             if (chunk > mss) chunk = mss;
             if (chunk > room) chunk = room;
+            if (chunk == 0) break;
 
             const bool last = flow.sentBytes + chunk == pending;
             SendTcp(flow, flow.sendUnacked + flow.sentBytes, static_cast<Types::U8>(TCP_ACK | (last ? TCP_PSH : 0)),
@@ -518,7 +552,11 @@ namespace
             const Types::U8 length = tcp[offset + 1];
 
             if (length < 2 || offset + length > headerBytes) break;
-            if (kind == TCP_OPTION_MSS && length == 4) return Read16(tcp + offset + 2);
+            if (kind == TCP_OPTION_MSS && length == 4)
+            {
+                const Types::U32 mss = Read16(tcp + offset + 2);
+                return mss < MIN_SEGMENT_BYTES ? MIN_SEGMENT_BYTES : mss;
+            }
 
             offset += length;
         }
@@ -529,6 +567,20 @@ namespace
     void OpenTcp(Types::U32 remoteAddress, Types::U16 remotePort, Types::U16 guestPort, Types::U32 sequence, Types::U32 window,
                  Types::U32 mss, TimePoint now)
     {
+        size_t liveFlows = 0;
+
+        for (const auto& existing : gRuntime->tcpFlows)
+        {
+            if (!existing->dead) ++liveFlows;
+        }
+
+        if (liveFlows >= MAX_TCP_FLOWS || gRuntime->tcpFlows.size() >= MAX_TCP_FLOWS * 2)
+        {
+            IncrementStat(gRuntime->stats.dropped);
+            SendReset(remoteAddress, remotePort, guestPort, 0, sequence + 1, true);
+            return;
+        }
+
         const int socket = ::socket(AF_INET, SOCK_STREAM, 0);
 
         if (socket < 0)
@@ -568,12 +620,12 @@ namespace
         flow->lastSend = now;
         flow->lastActivity = now;
         gRuntime->tcpFlows.push_back(std::move(flow));
-        ++gRuntime->stats.tcpFlows;
+        IncrementStat(gRuntime->stats.tcpFlows);
     }
 
     void AcceptAck(TcpFlow& flow, Types::U32 acknowledge)
     {
-        const Types::U32 outstanding = flow.sentBytes + (flow.finSent ? 1 : 0);
+        const Types::U32 outstanding = flow.sentBytes + (flow.finSent && !flow.finAcked ? 1u : 0u);
         const Types::U32 acked = acknowledge - flow.sendUnacked;
 
         if (acked == 0 || acked > outstanding) return;
@@ -588,7 +640,7 @@ namespace
 
         flow.toGuest.erase(flow.toGuest.begin(), flow.toGuest.begin() + dataAcked);
         flow.sentBytes -= dataAcked;
-        flow.sendUnacked += dataAcked;
+        flow.sendUnacked += acked;
         flow.lastSend = Clock::now();
     }
 
@@ -791,7 +843,7 @@ namespace
         }
 
         reply[option] = DHCP_OPTION_END;
-        ++gRuntime->stats.dhcpReplies;
+        IncrementStat(gRuntime->stats.dhcpReplies);
         LOG_INFO(Log::Category::Device, "net: dhcp %u -> %u", static_cast<unsigned>(type), static_cast<unsigned>(replyType));
         SendUdp(NetStack::GATEWAY_ADDRESS, DHCP_SERVER_PORT, BROADCAST_ADDRESS, DHCP_CLIENT_PORT, reply, DHCP_REPLY_BYTES, BROADCAST_MAC);
     }
@@ -827,6 +879,12 @@ namespace
 
         if (!flow)
         {
+            if (gRuntime->udpFlows.size() >= MAX_UDP_FLOWS)
+            {
+                IncrementStat(gRuntime->stats.dropped);
+                return;
+            }
+
             const int socket = ::socket(AF_INET, SOCK_DGRAM, 0);
 
             if (socket < 0) return;
@@ -848,12 +906,12 @@ namespace
             created->socket = socket;
             flow = created.get();
             gRuntime->udpFlows.push_back(std::move(created));
-            ++gRuntime->stats.udpFlows;
+            IncrementStat(gRuntime->stats.udpFlows);
         }
 
         flow->lastActivity = now;
 
-        if (send(flow->socket, payload, payloadBytes, 0) < 0) ++gRuntime->stats.dropped;
+        if (send(flow->socket, payload, payloadBytes, 0) < 0) IncrementStat(gRuntime->stats.dropped);
     }
 
     void HandleIcmp(const Types::U8* ip, Types::U32 ipLength, Types::U32 headerBytes, TimePoint now)
@@ -876,6 +934,12 @@ namespace
 
         if (!flow)
         {
+            if (gRuntime->pingFlows.size() >= MAX_PING_FLOWS)
+            {
+                IncrementStat(gRuntime->stats.dropped);
+                return;
+            }
+
             const int socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
 
             if (socket < 0) return;
@@ -896,7 +960,7 @@ namespace
 
         if (sendto(flow->socket, icmp, icmpBytes, 0, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) < 0)
         {
-            ++gRuntime->stats.dropped;
+            IncrementStat(gRuntime->stats.dropped);
         }
     }
 
@@ -994,7 +1058,7 @@ namespace
         {
             const ssize_t written = send(flow.socket, flow.toHost.data(), flow.toHost.size(), SEND_FLAGS);
 
-            if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             {
                 SendReset(flow.remoteAddress, flow.remotePort, flow.guestPort, flow.sendUnacked + flow.sentBytes, flow.guestNext, true);
                 flow.dead = true;
@@ -1021,7 +1085,8 @@ namespace
         if ((events & (POLLIN | POLLHUP | POLLERR)) && !flow.hostClosed && flow.state == TcpState::Established)
         {
             Types::U8 buffer[READ_CHUNK_BYTES];
-            Types::U32 room = TO_GUEST_LIMIT - static_cast<Types::U32>(flow.toGuest.size());
+            const Types::U32 buffered = static_cast<Types::U32>(flow.toGuest.size());
+            Types::U32 room = buffered < TO_GUEST_LIMIT ? TO_GUEST_LIMIT - buffered : 0;
 
             if (room > sizeof(buffer)) room = sizeof(buffer);
 
@@ -1035,7 +1100,7 @@ namespace
 
             if (received == 0) flow.hostClosed = true;
 
-            if (received < 0 && room && errno != EAGAIN && errno != EWOULDBLOCK)
+            if (received < 0 && room && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
             {
                 SendReset(flow.remoteAddress, flow.remotePort, flow.guestPort, flow.sendUnacked + flow.sentBytes, flow.guestNext, true);
                 flow.dead = true;
@@ -1050,7 +1115,7 @@ namespace
     {
         Types::U8 buffer[UDP_DATAGRAM_LIMIT];
 
-        while (true)
+        for (Types::U32 packet = 0; packet < MAX_SOCKET_BURST; ++packet)
         {
             const ssize_t received = recv(flow.socket, buffer, sizeof(buffer), 0);
 
@@ -1066,7 +1131,7 @@ namespace
     {
         Types::U8 buffer[UDP_DATAGRAM_LIMIT];
 
-        while (true)
+        for (Types::U32 packet = 0; packet < MAX_SOCKET_BURST; ++packet)
         {
             const ssize_t received = recv(flow.socket, buffer, sizeof(buffer), 0);
 
@@ -1075,12 +1140,17 @@ namespace
             Types::U32 offset = 0;
             const Types::U32 total = static_cast<Types::U32>(received);
 
-            if (total >= IPV4_HEADER_BYTES && (buffer[0] >> 4) == 4) offset = (buffer[0] & 0xF) * 4u;
+            if (total >= IPV4_HEADER_BYTES && (buffer[0] >> 4) == 4)
+            {
+                const Types::U32 ihl = (buffer[0] & 0xF) * 4u;
+                if (ihl >= IPV4_HEADER_BYTES) offset = ihl;
+            }
             if (offset + ICMP_HEADER_BYTES > total) continue;
 
             Types::U8* icmp = buffer + offset;
             const Types::U32 icmpBytes = total - offset;
 
+            if (icmpBytes > NetStack::MTU - IPV4_HEADER_BYTES) continue;
             if (icmp[0] != ICMP_ECHO_REPLY) continue;
 
             flow.lastActivity = now;
@@ -1154,9 +1224,9 @@ namespace
         }
     }
 
-    void Worker()
+    void Worker(std::shared_ptr<Runtime> runtimeOwner)
     {
-        Runtime& runtime = *gRuntime;
+        Runtime& runtime = *runtimeOwner;
         std::vector<pollfd> descriptors;
         std::vector<Types::U32> owners;
 
@@ -1241,48 +1311,77 @@ namespace
 
 bool NetStack::Start(FrameNotify notify, void* context)
 {
-    if (gRunning.load()) return true;
+    std::lock_guard<std::mutex> lifecycleLock(gLifecycleMutex);
+
+    if (gRunning.load(std::memory_order_acquire)) return true;
 
     int pipes[2];
 
     if (pipe(pipes) != 0) return false;
 
-    MakeNonBlocking(pipes[0]);
-    MakeNonBlocking(pipes[1]);
+    if (!MakeNonBlocking(pipes[0]) || !MakeNonBlocking(pipes[1]))
+    {
+        close(pipes[0]);
+        close(pipes[1]);
+        return false;
+    }
 
-    gRuntime = new Runtime();
-    gRuntime->wakeRead = pipes[0];
-    gRuntime->wakeWrite = pipes[1];
-    gRuntime->notify = notify;
-    gRuntime->notifyContext = context;
-    gRuntime->dnsAddress = ReadResolver();
-    gRuntime->ipIdentifier = 1;
+    auto runtime = std::make_shared<Runtime>();
+    runtime->wakeRead = pipes[0];
+    runtime->wakeWrite = pipes[1];
+    runtime->notify = notify;
+    runtime->notifyContext = context;
+    runtime->dnsAddress = ReadResolver();
+    runtime->ipIdentifier = 1;
+
+    {
+        std::lock_guard<std::mutex> lock(gRuntimeMutex);
+        gActiveRuntime = runtime;
+    }
+
+    gRuntime = runtime.get();
     gRunning.store(true, std::memory_order_release);
-    gWorker = new std::thread(Worker);
+    gWorker = new std::thread(Worker, runtime);
 
     LOG_INFO(Log::Category::Device, "net: user networking up, guest 10.0.2.15 gateway 10.0.2.2 dns %u.%u.%u.%u",
-             gRuntime->dnsAddress >> 24, (gRuntime->dnsAddress >> 16) & 0xFF, (gRuntime->dnsAddress >> 8) & 0xFF,
-             gRuntime->dnsAddress & 0xFF);
+             runtime->dnsAddress >> 24, (runtime->dnsAddress >> 16) & 0xFF, (runtime->dnsAddress >> 8) & 0xFF,
+             runtime->dnsAddress & 0xFF);
     return true;
 }
 
 void NetStack::Stop()
 {
-    if (!gRunning.exchange(false)) return;
+    std::lock_guard<std::mutex> lifecycleLock(gLifecycleMutex);
 
-    Wake();
-    gWorker->join();
-    delete gWorker;
-    gWorker = nullptr;
+    if (!gRunning.exchange(false, std::memory_order_acq_rel)) return;
 
-    for (auto& flow : gRuntime->tcpFlows) CloseSocket(flow->socket);
-    for (auto& flow : gRuntime->udpFlows) CloseSocket(flow->socket);
-    for (auto& flow : gRuntime->pingFlows) CloseSocket(flow->socket);
+    std::shared_ptr<Runtime> runtime;
 
-    close(gRuntime->wakeRead);
-    close(gRuntime->wakeWrite);
-    delete gRuntime;
+    {
+        std::lock_guard<std::mutex> lock(gRuntimeMutex);
+        runtime = std::move(gActiveRuntime);
+    }
+
+    if (runtime) WakeRuntime(*runtime);
+
+    if (gWorker)
+    {
+        gWorker->join();
+        delete gWorker;
+        gWorker = nullptr;
+    }
+
     gRuntime = nullptr;
+
+    if (runtime)
+    {
+        for (auto& flow : runtime->tcpFlows) CloseSocket(flow->socket);
+        runtime->tcpFlows.clear();
+        for (auto& flow : runtime->udpFlows) CloseSocket(flow->socket);
+        runtime->udpFlows.clear();
+        for (auto& flow : runtime->pingFlows) CloseSocket(flow->socket);
+        runtime->pingFlows.clear();
+    }
 }
 
 bool NetStack::Running()
@@ -1292,60 +1391,71 @@ bool NetStack::Running()
 
 void NetStack::SendFromGuest(const Types::U8* frame, Types::U32 length)
 {
-    if (!Running()) return;
-    if (length < ETHERNET_HEADER_BYTES || length > MAX_FRAME_BYTES + 4) return;
+    if (!frame || length < ETHERNET_HEADER_BYTES || length > MAX_FRAME_BYTES + 4) return;
+
+    const std::shared_ptr<Runtime> runtime = AcquireRuntime();
+
+    if (!runtime || !Running()) return;
 
     {
-        std::lock_guard<std::mutex> lock(gRuntime->queueMutex);
+        std::lock_guard<std::mutex> lock(runtime->queueMutex);
 
-        if (gRuntime->fromGuest.size() >= MAX_QUEUED_FRAMES)
+        if (runtime->fromGuest.size() >= MAX_QUEUED_FRAMES)
         {
-            ++gRuntime->stats.dropped;
+            ++runtime->stats.dropped;
             return;
         }
 
-        gRuntime->stats.bytesFromGuest += length;
-        ++gRuntime->stats.framesFromGuest;
-        gRuntime->fromGuest.emplace_back(frame, frame + length);
+        runtime->stats.bytesFromGuest += length;
+        ++runtime->stats.framesFromGuest;
+        runtime->fromGuest.emplace_back(frame, frame + length);
     }
 
-    Wake();
+    WakeRuntime(*runtime);
 }
 
 Types::U32 NetStack::ReceiveForGuest(Types::U8* frame, Types::U32 capacity)
 {
-    if (!Running()) return 0;
+    if (!frame || capacity == 0) return 0;
 
-    std::lock_guard<std::mutex> lock(gRuntime->queueMutex);
+    const std::shared_ptr<Runtime> runtime = AcquireRuntime();
 
-    if (gRuntime->toGuest.empty()) return 0;
+    if (!runtime || !Running()) return 0;
 
-    std::vector<Types::U8>& next = gRuntime->toGuest.front();
+    std::lock_guard<std::mutex> lock(runtime->queueMutex);
+
+    if (runtime->toGuest.empty()) return 0;
+
+    std::vector<Types::U8>& next = runtime->toGuest.front();
     const Types::U32 length = static_cast<Types::U32>(next.size());
 
     if (length > capacity)
     {
-        gRuntime->toGuest.pop_front();
+        runtime->toGuest.pop_front();
         return 0;
     }
 
     std::memcpy(frame, next.data(), length);
-    gRuntime->toGuest.pop_front();
+    runtime->toGuest.pop_front();
     return length;
 }
 
 bool NetStack::Pending()
 {
-    if (!Running()) return false;
+    const std::shared_ptr<Runtime> runtime = AcquireRuntime();
 
-    std::lock_guard<std::mutex> lock(gRuntime->queueMutex);
-    return !gRuntime->toGuest.empty();
+    if (!runtime || !Running()) return false;
+
+    std::lock_guard<std::mutex> lock(runtime->queueMutex);
+    return !runtime->toGuest.empty();
 }
 
 NetStack::Stats NetStack::Snapshot()
 {
-    if (!gRuntime) return {};
+    const std::shared_ptr<Runtime> runtime = AcquireRuntime();
 
-    std::lock_guard<std::mutex> lock(gRuntime->queueMutex);
-    return gRuntime->stats;
+    if (!runtime) return {};
+
+    std::lock_guard<std::mutex> lock(runtime->queueMutex);
+    return runtime->stats;
 }
