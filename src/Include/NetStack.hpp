@@ -16,6 +16,7 @@ namespace NetStack
     static constexpr Types::U32 LEASE_SECONDS = 86400;
 
     static constexpr Types::U8 GATEWAY_MAC[MAC_BYTES] = { 0x52, 0x54, 0x00, 0x12, 0x35, 0x02 };
+    static constexpr const char* ALLOW_HOST_LOOPBACK_ENV = "DM2Q_NET_ALLOW_HOST_LOOPBACK";
 
     using FrameNotify = void (*)(void* context);
 
@@ -30,6 +31,9 @@ namespace NetStack
         Types::U64 dhcpReplies;
         Types::U64 dropped;
     };
+
+    void SetAllowHostLoopback(bool allow);
+    bool HostLoopbackAllowed();
 
     bool Start(FrameNotify notify, void* context);
     void Stop();

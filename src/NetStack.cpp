@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -89,6 +90,7 @@ namespace
     constexpr Types::U32 LOOPBACK_ADDRESS = 0x7F000001;
     constexpr Types::U32 FALLBACK_DNS_ADDRESS = 0x08080808;
     constexpr Types::U32 BROADCAST_ADDRESS = 0xFFFFFFFF;
+    constexpr Types::U32 MAX_LOOPBACK_BLOCK_LOGS = 8;
     constexpr Types::U8 BROADCAST_MAC[NetStack::MAC_BYTES] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 #ifdef MSG_NOSIGNAL
     constexpr int SEND_FLAGS = MSG_NOSIGNAL;
@@ -163,11 +165,24 @@ namespace
         NetStack::FrameNotify notify;
         void* notifyContext;
         NetStack::Stats stats;
+        bool allowHostLoopback = false;
+        Types::U32 loopbackBlockedLogs = 0;
     };
 
     Runtime* gRuntime = nullptr;
     std::thread* gWorker = nullptr;
     std::atomic<bool> gRunning{false};
+    std::atomic<bool> gAllowHostLoopbackRequested{false};
+
+    bool EnvironmentAllowHostLoopback()
+    {
+        if (gAllowHostLoopbackRequested.load(std::memory_order_acquire)) return true;
+
+        const char* text = std::getenv(NetStack::ALLOW_HOST_LOOPBACK_ENV);
+        if (!text || text[0] == 0) return false;
+
+        return std::strcmp(text, "1") == 0 || std::strcmp(text, "true") == 0 || std::strcmp(text, "yes") == 0;
+    }
 
     Types::U16 Read16(const Types::U8* bytes)
     {
@@ -253,12 +268,43 @@ namespace
         return result;
     }
 
-    Types::U32 HostTarget(Types::U32 address, Types::U16 port, Types::U8 protocol)
+    bool IsHostLoopbackOrUnspecified(Types::U32 address)
     {
-        if (address == NetStack::DNS_ADDRESS && port == DNS_PORT && protocol == PROTOCOL_UDP) return gRuntime->dnsAddress;
-        if (address == NetStack::GATEWAY_ADDRESS || address == NetStack::DNS_ADDRESS) return LOOPBACK_ADDRESS;
+        const Types::U32 firstOctet = address >> 24;
+        return firstOctet == 0u || firstOctet == 127u;
+    }
 
-        return address;
+    void NoteBlockedLoopback(Types::U32 address, Types::U16 port, Types::U8 protocol)
+    {
+        if (gRuntime->loopbackBlockedLogs >= MAX_LOOPBACK_BLOCK_LOGS) return;
+        ++gRuntime->loopbackBlockedLogs;
+
+        const char* proto = protocol == PROTOCOL_TCP ? "tcp" : (protocol == PROTOCOL_UDP ? "udp" : "icmp");
+        LOG_WARN(Log::Category::Device,
+                 "net: blocked guest %s traffic to host loopback target %u.%u.%u.%u:%u (pass --allow-host-loopback or set %s=1 to enable)",
+                 proto, (address >> 24) & 0xFF, (address >> 16) & 0xFF, (address >> 8) & 0xFF, address & 0xFF,
+                 static_cast<unsigned>(port), NetStack::ALLOW_HOST_LOOPBACK_ENV);
+    }
+
+    bool ResolveHostTarget(Types::U32 address, Types::U16 port, Types::U8 protocol, Types::U32& target)
+    {
+        if (address == NetStack::DNS_ADDRESS && port == DNS_PORT && protocol == PROTOCOL_UDP)
+        {
+            target = gRuntime->dnsAddress;
+            return true;
+        }
+
+        if (address == NetStack::GATEWAY_ADDRESS || address == NetStack::DNS_ADDRESS)
+        {
+            if (!gRuntime->allowHostLoopback) return false;
+            target = LOOPBACK_ADDRESS;
+            return true;
+        }
+
+        if (!gRuntime->allowHostLoopback && IsHostLoopbackOrUnspecified(address)) return false;
+
+        target = address;
+        return true;
     }
 
     Types::U32 ReadResolver()
@@ -529,6 +575,15 @@ namespace
     void OpenTcp(Types::U32 remoteAddress, Types::U16 remotePort, Types::U16 guestPort, Types::U32 sequence, Types::U32 window,
                  Types::U32 mss, TimePoint now)
     {
+        Types::U32 hostAddress = 0;
+
+        if (!ResolveHostTarget(remoteAddress, remotePort, PROTOCOL_TCP, hostAddress))
+        {
+            NoteBlockedLoopback(remoteAddress, remotePort, PROTOCOL_TCP);
+            ++gRuntime->stats.dropped;
+            SendReset(remoteAddress, remotePort, guestPort, 0, sequence + 1, true);
+            return;
+        }
         const int socket = ::socket(AF_INET, SOCK_STREAM, 0);
 
         if (socket < 0)
@@ -544,7 +599,7 @@ namespace
 #endif
         MakeNonBlocking(socket);
 
-        const sockaddr_in target = HostAddress(HostTarget(remoteAddress, remotePort, PROTOCOL_TCP), remotePort);
+        const sockaddr_in target = HostAddress(hostAddress, remotePort);
         const int result = connect(socket, reinterpret_cast<const sockaddr*>(&target), sizeof(target));
 
         if (result != 0 && errno != EINPROGRESS)
@@ -823,6 +878,15 @@ namespace
         if ((remoteAddress | NetStack::NETMASK) == BROADCAST_ADDRESS && (remoteAddress & NetStack::NETMASK) ==
             (NetStack::GUEST_ADDRESS & NetStack::NETMASK)) return;
 
+        Types::U32 hostAddress = 0;
+
+        if (!ResolveHostTarget(remoteAddress, remotePort, PROTOCOL_UDP, hostAddress))
+        {
+            NoteBlockedLoopback(remoteAddress, remotePort, PROTOCOL_UDP);
+            ++gRuntime->stats.dropped;
+            return;
+        }
+
         UdpFlow* flow = FindUdp(remoteAddress, remotePort, guestPort);
 
         if (!flow)
@@ -833,7 +897,7 @@ namespace
 
             MakeNonBlocking(socket);
 
-            const sockaddr_in target = HostAddress(HostTarget(remoteAddress, remotePort, PROTOCOL_UDP), remotePort);
+            const sockaddr_in target = HostAddress(hostAddress, remotePort);
 
             if (connect(socket, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) != 0)
             {
@@ -866,6 +930,14 @@ namespace
 
         const Types::U32 remoteAddress = Read32(ip + 16);
         const Types::U16 identifier = Read16(icmp + 4);
+        Types::U32 hostAddress = 0;
+
+        if (!ResolveHostTarget(remoteAddress, 0, PROTOCOL_ICMP, hostAddress))
+        {
+            NoteBlockedLoopback(remoteAddress, 0, PROTOCOL_ICMP);
+            ++gRuntime->stats.dropped;
+            return;
+        }
 
         PingFlow* flow = nullptr;
 
@@ -892,7 +964,7 @@ namespace
 
         flow->lastActivity = now;
 
-        const sockaddr_in target = HostAddress(HostTarget(remoteAddress, 0, PROTOCOL_ICMP), 0);
+        const sockaddr_in target = HostAddress(hostAddress, 0);
 
         if (sendto(flow->socket, icmp, icmpBytes, 0, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) < 0)
         {
@@ -1239,6 +1311,18 @@ namespace
     }
 }
 
+void NetStack::SetAllowHostLoopback(bool allow)
+{
+    gAllowHostLoopbackRequested.store(allow, std::memory_order_release);
+}
+
+bool NetStack::HostLoopbackAllowed()
+{
+    if (gRunning.load(std::memory_order_acquire) && gRuntime) return gRuntime->allowHostLoopback;
+
+    return EnvironmentAllowHostLoopback();
+}
+
 bool NetStack::Start(FrameNotify notify, void* context)
 {
     if (gRunning.load()) return true;
@@ -1257,12 +1341,13 @@ bool NetStack::Start(FrameNotify notify, void* context)
     gRuntime->notifyContext = context;
     gRuntime->dnsAddress = ReadResolver();
     gRuntime->ipIdentifier = 1;
+    gRuntime->allowHostLoopback = EnvironmentAllowHostLoopback();
     gRunning.store(true, std::memory_order_release);
     gWorker = new std::thread(Worker);
 
-    LOG_INFO(Log::Category::Device, "net: user networking up, guest 10.0.2.15 gateway 10.0.2.2 dns %u.%u.%u.%u",
+    LOG_INFO(Log::Category::Device, "net: user networking up, guest 10.0.2.15 gateway 10.0.2.2 dns %u.%u.%u.%u host-loopback %s",
              gRuntime->dnsAddress >> 24, (gRuntime->dnsAddress >> 16) & 0xFF, (gRuntime->dnsAddress >> 8) & 0xFF,
-             gRuntime->dnsAddress & 0xFF);
+             gRuntime->dnsAddress & 0xFF, gRuntime->allowHostLoopback ? "enabled" : "blocked");
     return true;
 }
 

@@ -12,6 +12,7 @@
 #include "DisplayOut.hpp"
 #include "EfsOverlay.hpp"
 #include "FactoryKeys.hpp"
+#include "NetStack.hpp"
 #include "RamDump.hpp"
 #include "Scm.hpp"
 #include "Snapshot.hpp"
@@ -109,6 +110,10 @@ static const char* USAGE =
     "                     adb reaches the guest at 127.0.0.1:5663. The guest relay itself comes from\n"
     "                     tools/adb-relay-inject.py, run once against your own disk clone. A debug\n"
     "                     instrument, off by default; see docs/Observability.md\n"
+    "  --allow-host-loopback\n"
+    "                     allow guest traffic to reach host loopback (127.0.0.1 via 10.0.2.2/10.0.2.3\n"
+    "                     or direct 127.0.0.0/8 and 0.0.0.0/8). Off by default to isolate host services;\n"
+    "                     UDP DNS to 10.0.2.3:53 stays enabled. Also controlled by DM2Q_NET_ALLOW_HOST_LOOPBACK=1\n"
     "  --append TEXT      kernel command line written to /chosen/bootargs in the dtb\n"
     "  --lock-state S     bootloader lock state the emulated ABL reports, locked (default) or unlocked. The ABL\n"
     "                     owns verifiedbootstate, vbmeta.* and veritymode and replaces any copies in --append;\n"
@@ -226,6 +231,7 @@ int main(int argc, char** argv)
     Machine::Config config = Machine::DefaultConfig();
     config.useHvf = Hvf::Available();
     bool window = HostDisplay::Available();
+    bool allowHostLoopback = false;
     Types::U64 budget = 0;
     bool valid = false;
     const char* ramDumpPath = nullptr;
@@ -412,6 +418,12 @@ int main(int argc, char** argv)
             continue;
         }
 
+        if (std::strcmp(argument, "--allow-host-loopback") == 0)
+        {
+            allowHostLoopback = true;
+            continue;
+        }
+
         if (std::strcmp(argument, "--lock-state") == 0)
         {
             if (!NeedsValue(argument, index, argc)) return 2;
@@ -593,6 +605,8 @@ int main(int argc, char** argv)
 
         return 2;
     }
+
+    NetStack::SetAllowHostLoopback(allowHostLoopback);
 
     if (gProvisionPath != nullptr)
     {
