@@ -365,7 +365,7 @@ static Types::U32 InboundAvailable(const EdgeState& state)
 
 static Types::U32 OutboundSpace(const EdgeState& state)
 {
-    if (!state.attached || state.outboundBytes == 0) return 0;
+    if (!state.attached || state.outboundBytes < 2u) return 0;
 
     const Types::U32 head = DescriptorWord(state, state.produceHeadIndex);
     const Types::U32 tail = DescriptorWord(state, state.peerTailIndex);
@@ -407,7 +407,8 @@ static bool EmitLocked(EdgeState& state, Types::U16 command, Types::U16 param1, 
     if (!RingCopyIn(state.outboundFifo, state.outboundBytes, head, staging, total)) return false;
 
     std::atomic_thread_fence(std::memory_order_release);
-    DescriptorWordSet(state, state.produceHeadIndex, (head + total) % state.outboundBytes);
+    DescriptorWordSet(state, state.produceHeadIndex,
+                      static_cast<Types::U32>((static_cast<Types::U64>(head) + total) % state.outboundBytes));
 
     ++state.txFrames;
     state.txBytes += total;
@@ -654,6 +655,13 @@ static void FlushPendingLocked(EdgeState& state)
         const Types::U32 channelIndex = state.pending[index].channelIndex;
         const Types::U32 length = state.pending[index].length;
 
+        if (length > Glink::PENDING_PAYLOAD_BYTES || channelIndex >= state.channelCount)
+        {
+            state.pending[index].length = 0;
+            state.pending[index].channelIndex = Glink::MAX_CHANNELS;
+            continue;
+        }
+
         if (FreeIntentLocked(state, channelIndex, length) >= Glink::PEER_INTENT_SLOTS) continue;
 
         Types::U8 copy[Glink::PENDING_PAYLOAD_BYTES];
@@ -688,6 +696,8 @@ static void AnnounceChannelsLocked(EdgeState& state)
 static void QrtrSendTo(EdgeState& state, Types::U32 channelIndex, Types::U32 type, Types::U32 sourcePort,
                        Types::U32 destinationNode, Types::U32 destinationPort, const Types::U8* payload, Types::U32 length)
 {
+    if (length > QMI_MESSAGE_LIMIT) return;
+
     Types::U8 packet[Glink::QRTR_HEADER_BYTES + QMI_MESSAGE_LIMIT];
 
     const Types::U32 padded = (length + 3u) & ~3u;
@@ -1348,7 +1358,8 @@ static void PollEdgeLocked(EdgeState& state, Types::U32 edgeIndex)
             return;
         }
 
-        DescriptorWordSet(state, state.consumeTailIndex, (tail + frame.totalBytes) % state.inboundBytes);
+        DescriptorWordSet(state, state.consumeTailIndex,
+                          static_cast<Types::U32>((static_cast<Types::U64>(tail) + frame.totalBytes) % state.inboundBytes));
         ++state.rxFrames;
         state.rxBytes += frame.totalBytes;
 
@@ -1528,7 +1539,7 @@ bool Glink::Attach(Glink::Edge edge)
     const Types::U32 inboundBytes = Smem::ItemSize(partition, Glink::FIFO_AP_TO_DSP_ITEM);
     const Types::U32 outboundBytes = Smem::ItemSize(partition, Glink::FIFO_DSP_TO_AP_ITEM);
 
-    if (inboundBytes == 0 || outboundBytes == 0) return false;
+    if (inboundBytes < 2u || outboundBytes < 2u) return false;
 
     state->descriptor = descriptor;
     state->inboundFifo = inbound;
@@ -1560,8 +1571,8 @@ bool Glink::AttachSpss(Types::GuestPhys configAddress, Types::U32 totalBytes)
     const Types::U32 inboundBytes = DescriptorWord(*state, 2);
     const Types::U32 outboundBytes = DescriptorWord(*state, 5);
 
-    if (inboundBytes == 0 || outboundBytes == 0
-        || Glink::SPSS_CFG_BYTES + inboundBytes + outboundBytes > totalBytes)
+    if (inboundBytes < 2u || outboundBytes < 2u
+        || static_cast<Types::U64>(Glink::SPSS_CFG_BYTES) + inboundBytes + outboundBytes > totalBytes)
     {
         state->attached = false;
         state->descriptor = 0;
@@ -1667,6 +1678,8 @@ void Glink::Doorbell(Types::U32 clientId, Types::U32 signalId)
 
 Types::U32 Glink::ChannelCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->channelCount : 0;
@@ -1674,6 +1687,8 @@ Types::U32 Glink::ChannelCount(Glink::Edge edge)
 
 const char* Glink::ChannelName(Glink::Edge edge, Types::U32 index)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     if (!state || index >= state->channelCount) return nullptr;
@@ -1876,7 +1891,7 @@ bool Glink::PeerWrite(Glink::Edge edge, const void* bytes, Types::U32 length)
     const Types::U32 head = DescriptorWord(*state, state->peerHeadIndex);
     const Types::U32 tail = DescriptorWord(*state, state->consumeTailIndex);
 
-    if (head >= state->inboundBytes || tail >= state->inboundBytes) return false;
+    if (head >= state->inboundBytes || tail >= state->inboundBytes || state->inboundBytes < 2u) return false;
 
     const Types::U32 space = (tail > head ? tail - head : state->inboundBytes - head + tail) - 1u;
 
@@ -1886,7 +1901,7 @@ bool Glink::PeerWrite(Glink::Edge edge, const void* bytes, Types::U32 length)
         return false;
     }
 
-    DescriptorWordSet(*state, state->peerHeadIndex, (head + length) % state->inboundBytes);
+    DescriptorWordSet(*state, state->peerHeadIndex, static_cast<Types::U32>((static_cast<Types::U64>(head) + length) % state->inboundBytes));
 
     return true;
 }
@@ -1919,7 +1934,7 @@ bool Glink::PeerRead(Glink::Edge edge, void* destination, Types::U32 length)
 
     EdgeState* state = EdgeAt(edge);
 
-    if (!state || !state->attached || !destination) return false;
+    if (!state || !state->attached || !destination || state->outboundBytes < 2u) return false;
     if (length > OutboundAvailable(*state)) return false;
 
     const Types::U32 tail = DescriptorWord(*state, state->peerTailIndex);
@@ -1929,13 +1944,15 @@ bool Glink::PeerRead(Glink::Edge edge, void* destination, Types::U32 length)
         return false;
     }
 
-    DescriptorWordSet(*state, state->peerTailIndex, (tail + length) % state->outboundBytes);
+    DescriptorWordSet(*state, state->peerTailIndex, static_cast<Types::U32>((static_cast<Types::U64>(tail) + length) % state->outboundBytes));
 
     return true;
 }
 
 Types::U32 Glink::RxFrameCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->rxFrames : 0;
@@ -1943,6 +1960,8 @@ Types::U32 Glink::RxFrameCount(Glink::Edge edge)
 
 Types::U32 Glink::TxFrameCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->txFrames : 0;
@@ -1950,6 +1969,8 @@ Types::U32 Glink::TxFrameCount(Glink::Edge edge)
 
 Types::U32 Glink::RxByteCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->rxBytes : 0;
@@ -1957,6 +1978,8 @@ Types::U32 Glink::RxByteCount(Glink::Edge edge)
 
 Types::U32 Glink::TxByteCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->txBytes : 0;
@@ -1964,6 +1987,8 @@ Types::U32 Glink::TxByteCount(Glink::Edge edge)
 
 Types::U32 Glink::DesyncCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->desyncs : 0;
@@ -1971,6 +1996,8 @@ Types::U32 Glink::DesyncCount(Glink::Edge edge)
 
 Types::U32 Glink::UnknownCommandCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->unknownCommands : 0;
@@ -1978,6 +2005,8 @@ Types::U32 Glink::UnknownCommandCount(Glink::Edge edge)
 
 Types::U32 Glink::IntentExhaustionCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->intentExhaustion : 0;
@@ -1985,6 +2014,8 @@ Types::U32 Glink::IntentExhaustionCount(Glink::Edge edge)
 
 Types::U32 Glink::IntentOverflowCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->intentOverflow : 0;
@@ -2010,6 +2041,8 @@ Types::U32 Glink::PendingCount(Glink::Edge edge)
 
 Types::U32 Glink::DroppedPacketCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->droppedPackets : 0;
@@ -2017,6 +2050,8 @@ Types::U32 Glink::DroppedPacketCount(Glink::Edge edge)
 
 Types::U32 Glink::ResetCount(Glink::Edge edge)
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     const EdgeState* state = EdgeAt(edge);
 
     return state ? state->resets : 0;
@@ -2024,31 +2059,43 @@ Types::U32 Glink::ResetCount(Glink::Edge edge)
 
 Types::U32 Glink::QmiRequestCount()
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     return qmiRequests;
 }
 
 Types::U32 Glink::QmiReplyCount()
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     return qmiReplies;
 }
 
 Types::U32 Glink::PdrIndicationCount()
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     return pdrIndications;
 }
 
 Types::U32 Glink::QrtrPacketCount()
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     return qrtrPackets;
 }
 
 Types::U32 Glink::UnroutedDataCount()
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     return unroutedData;
 }
 
 Types::U32 Glink::GprLostReplyCount()
 {
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
     return gprLostReplies;
 }
 
@@ -2164,8 +2211,41 @@ bool Glink::RestoreState(const Glink::SavedState& saved)
 
     for (Types::U32 index = 0; index < EDGE_SLOTS; ++index)
     {
-        if (saved.edges[index].channelCount != edges[index].channelCount) return false;
-        if (saved.edges[index].smemHost != edges[index].smemHost) return false;
+        const Glink::SavedEdge& entry = saved.edges[index];
+
+        if (entry.channelCount != edges[index].channelCount) return false;
+        if (entry.smemHost != edges[index].smemHost) return false;
+        if (entry.attached != 0 && (entry.inboundBytes < 2u || entry.outboundBytes < 2u)) return false;
+
+        for (Types::U32 slot = 0; slot < Glink::PEER_INTENT_SLOTS; ++slot)
+        {
+            if (entry.intents[slot].used != 0 && entry.intents[slot].channelIndex >= entry.channelCount) return false;
+        }
+
+        for (Types::U32 slot = 0; slot < Glink::PENDING_SLOTS; ++slot)
+        {
+            if (entry.pending[slot].length > Glink::PENDING_PAYLOAD_BYTES) return false;
+            if (entry.pending[slot].length != 0 && entry.pending[slot].channelIndex >= entry.channelCount) return false;
+        }
+    }
+
+    for (Types::U32 slot = 0; slot < Glink::PDR_QUEUE_SLOTS; ++slot)
+    {
+        if (saved.pdrQueue[slot].active != 0)
+        {
+            if (saved.pdrQueue[slot].edgeIndex >= EDGE_SLOTS) return false;
+            if (saved.pdrQueue[slot].channelIndex >= edges[saved.pdrQueue[slot].edgeIndex].channelCount) return false;
+        }
+    }
+
+    Ssc::SavedState prevSsc = {};
+    Ssc::SaveState(prevSsc);
+
+    if (!Ssc::RestoreState(saved.ssc)) return false;
+    if (!Fastrpc::RestoreState(saved.fastrpc))
+    {
+        Ssc::RestoreState(prevSsc);
+        return false;
     }
 
     pdrNextDeadline = saved.pdrNextDeadline;
@@ -2177,9 +2257,6 @@ bool Glink::RestoreState(const Glink::SavedState& saved)
     qrtrPackets = saved.qrtrPackets;
     unroutedData = saved.unroutedData;
     gprLostReplies = saved.gprLostReplies;
-
-    if (!Ssc::RestoreState(saved.ssc)) return false;
-    if (!Fastrpc::RestoreState(saved.fastrpc)) return false;
 
     for (Types::U32 index = 0; index < EDGE_SLOTS; ++index)
     {
@@ -2256,6 +2333,7 @@ bool Glink::RestoreState(const Glink::SavedState& saved)
         {
             pdrQueue[slot].path[byte] = saved.pdrQueue[slot].path[byte];
         }
+        pdrQueue[slot].path[Glink::PDR_PATH_BYTES - 1] = 0;
     }
 
     return true;

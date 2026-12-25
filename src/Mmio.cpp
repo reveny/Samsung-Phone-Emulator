@@ -1,6 +1,7 @@
 #include "Mmio.hpp"
 
 #include <atomic>
+#include <cstdint>
 
 static constexpr Types::U32 MAX_REGIONS = 256;
 static constexpr Types::U64 ADDRESS_LIMIT = ~static_cast<Types::U64>(0);
@@ -28,6 +29,7 @@ static Mmio::Region overlays[MAX_OVERLAYS];
 static std::atomic<Types::U32> overlayCount{0};
 static std::atomic<bool> frozen{false};
 static std::atomic<Types::U64> pageCache[PAGE_CACHE_SIZE];
+static std::atomic<Types::U64> fallbackAccesses{0};
 
 static Types::U32 PageCacheSlot(Types::U64 page)
 {
@@ -141,6 +143,7 @@ Types::Status Mmio::Initialise()
 
     overlayCount.store(0, std::memory_order_relaxed);
     regionCount.store(0, std::memory_order_relaxed);
+    fallbackAccesses.store(0, std::memory_order_relaxed);
     frozen.store(false, std::memory_order_release);
 
     return Types::Status::Ok;
@@ -152,6 +155,7 @@ void Mmio::Shutdown()
 
     overlayCount.store(0, std::memory_order_relaxed);
     regionCount.store(0, std::memory_order_relaxed);
+    fallbackAccesses.store(0, std::memory_order_relaxed);
     frozen.store(false, std::memory_order_release);
 }
 
@@ -237,6 +241,7 @@ const Mmio::Region* Mmio::Find(Types::GuestPhys address)
         const Types::U64 region = cached & PAGE_CACHE_REGION_MASK;
 
         if (region == PAGE_CACHE_NO_REGION) return nullptr;
+        if (region >= count) return FindBinaryAndRecord(address, count, page, slot);
 
         return &regions[region];
     }
@@ -246,7 +251,6 @@ const Mmio::Region* Mmio::Find(Types::GuestPhys address)
 
 static Mmio::FallbackRead fallbackRead = nullptr;
 static Mmio::FallbackWrite fallbackWrite = nullptr;
-static Types::U64 fallbackAccesses = 0;
 
 Types::Status Mmio::SetFallback(Mmio::FallbackRead read, Mmio::FallbackWrite write)
 {
@@ -266,7 +270,7 @@ void Mmio::ClearFallback()
 
 Types::U64 Mmio::FallbackAccessCount()
 {
-    return fallbackAccesses;
+    return fallbackAccesses.load(std::memory_order_relaxed);
 }
 
 Types::U64 Mmio::Read(Types::GuestPhys address, Types::AccessSize size, Types::Status& status)
@@ -276,7 +280,7 @@ Types::U64 Mmio::Read(Types::GuestPhys address, Types::AccessSize size, Types::S
     {
         if (fallbackRead)
         {
-            fallbackAccesses = fallbackAccesses + 1;
+            fallbackAccesses.fetch_add(1, std::memory_order_relaxed);
             status = Types::Status::Ok;
             return fallbackRead(address, size);
         }
@@ -310,7 +314,7 @@ void Mmio::Write(Types::GuestPhys address, Types::U64 value, Types::AccessSize s
     {
         if (fallbackWrite)
         {
-            fallbackAccesses = fallbackAccesses + 1;
+            fallbackAccesses.fetch_add(1, std::memory_order_relaxed);
             status = Types::Status::Ok;
             fallbackWrite(address, value, size);
             return;
@@ -344,8 +348,23 @@ Types::U32 Mmio::RegionCount()
 
 Types::U32 Mmio::IndexOf(const Mmio::Region* region)
 {
-    if (region >= regions && region < regions + MAX_REGIONS) return static_cast<Types::U32>(region - regions);
-    if (region >= overlays && region < overlays + MAX_OVERLAYS) return MAX_REGIONS + static_cast<Types::U32>(region - overlays);
+    if (!region) return Mmio::NO_INDEX;
+
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(region);
+    const std::uintptr_t regionsBase = reinterpret_cast<std::uintptr_t>(regions);
+    const std::uintptr_t regionsEnd = regionsBase + sizeof(regions);
+    if (address >= regionsBase && address < regionsEnd && ((address - regionsBase) % sizeof(Mmio::Region)) == 0)
+    {
+        return static_cast<Types::U32>((address - regionsBase) / sizeof(Mmio::Region));
+    }
+
+    const std::uintptr_t overlaysBase = reinterpret_cast<std::uintptr_t>(overlays);
+    const std::uintptr_t overlaysEnd = overlaysBase + sizeof(overlays);
+    if (address >= overlaysBase && address < overlaysEnd && ((address - overlaysBase) % sizeof(Mmio::Region)) == 0)
+    {
+        return MAX_REGIONS + static_cast<Types::U32>((address - overlaysBase) / sizeof(Mmio::Region));
+    }
+
     return Mmio::NO_INDEX;
 }
 

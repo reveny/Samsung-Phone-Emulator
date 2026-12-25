@@ -19,6 +19,7 @@
 #include "Types.hpp"
 #include "Uart.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -166,17 +167,39 @@ static Types::U64 ParseNumber(const char* text, bool& valid)
 
     if (!text || text[0] == 0) return 0;
 
+    const char* scan = text;
+    while (*scan == ' ' || *scan == '\t') ++scan;
+    if (*scan == '-' || *scan == 0) return 0;
+
     char* end = nullptr;
+    errno = 0;
     const unsigned long long value = std::strtoull(text, &end, 0);
 
-    if (end == text) return 0;
+    if (end == text || errno == ERANGE) return 0;
 
     Types::U64 scale = 1;
 
-    if (*end == 'k' || *end == 'K') scale = 1024ULL;
-    else if (*end == 'm' || *end == 'M') scale = 1024ULL * 1024ULL;
-    else if (*end == 'g' || *end == 'G') scale = 1024ULL * 1024ULL * 1024ULL;
-    else if (*end != 0) return 0;
+    if (*end == 'k' || *end == 'K')
+    {
+        if (end[1] != 0) return 0;
+        scale = 1024ULL;
+    }
+    else if (*end == 'm' || *end == 'M')
+    {
+        if (end[1] != 0) return 0;
+        scale = 1024ULL * 1024ULL;
+    }
+    else if (*end == 'g' || *end == 'G')
+    {
+        if (end[1] != 0) return 0;
+        scale = 1024ULL * 1024ULL * 1024ULL;
+    }
+    else if (*end != 0)
+    {
+        return 0;
+    }
+
+    if (static_cast<Types::U64>(value) > ~Types::U64(0) / scale) return 0;
 
     valid = true;
 
@@ -295,9 +318,17 @@ int main(int argc, char** argv)
         {
             if (!NeedsValue(argument, index, argc)) return 2;
             const char* name = argv[++index];
-            if (name[0] == 'x') config.breakDumpRegister = static_cast<Types::I32>(ParseNumber(name + 1, valid));
-            else config.breakDumpAddress = ParseNumber(name, valid);
-            if (!valid) return 2;
+            if (name[0] == 'x')
+            {
+                const Types::U64 reg = ParseNumber(name + 1, valid);
+                if (!valid || reg > 30) return 2;
+                config.breakDumpRegister = static_cast<Types::I32>(reg);
+            }
+            else
+            {
+                config.breakDumpAddress = ParseNumber(name, valid);
+                if (!valid) return 2;
+            }
             continue;
         }
         if (std::strcmp(argument, "--break-dump-bytes") == 0)
@@ -334,7 +365,14 @@ int main(int argc, char** argv)
             const char* name = argv[++index];
             const char* equals = std::strchr(name, '=');
             if (name[0] != 'x' || equals == nullptr || equals == name + 1) return 2;
-            config.breakRegister = static_cast<Types::I32>(std::atoi(name + 1));
+            Types::U32 reg = 0;
+            for (const char* p = name + 1; p < equals; ++p)
+            {
+                if (*p < '0' || *p > '9') return 2;
+                reg = reg * 10u + static_cast<Types::U32>(*p - '0');
+                if (reg > 30u) return 2;
+            }
+            config.breakRegister = static_cast<Types::I32>(reg);
             config.breakRegisterValue = ParseNumber(equals + 1, valid);
             if (!valid) return 2;
             continue;
@@ -342,8 +380,9 @@ int main(int argc, char** argv)
         if (std::strcmp(argument, "--run-seconds") == 0)
         {
             if (!NeedsValue(argument, index, argc)) return 2;
-            gRunNanos = ParseNumber(argv[++index], valid) * 1000000000ULL;
-            if (!valid) return 2;
+            const Types::U64 seconds = ParseNumber(argv[++index], valid);
+            if (!valid || seconds > ~Types::U64(0) / 1000000000ULL) return 2;
+            gRunNanos = seconds * 1000000000ULL;
             continue;
         }
         if (std::strcmp(argument, "--help") == 0)
@@ -469,8 +508,9 @@ int main(int argc, char** argv)
         if (std::strcmp(argument, "--cores") == 0)
         {
             if (!NeedsValue(argument, index, argc)) return 2;
-            config.coreCount = static_cast<Types::U32>(ParseNumber(argv[++index], valid));
-            if (!valid) return 2;
+            const Types::U64 parsed = ParseNumber(argv[++index], valid);
+            if (!valid || parsed > 0xFFFFFFFFULL) return 2;
+            config.coreCount = static_cast<Types::U32>(parsed);
             continue;
         }
 
@@ -485,8 +525,9 @@ int main(int argc, char** argv)
         if (std::strcmp(argument, "--exception-limit") == 0)
         {
             if (!NeedsValue(argument, index, argc)) return 2;
-            config.exceptionLimit = static_cast<Types::U32>(ParseNumber(argv[++index], valid));
-            if (!valid) return 2;
+            const Types::U64 parsed = ParseNumber(argv[++index], valid);
+            if (!valid || parsed > 0xFFFFFFFFULL) return 2;
+            config.exceptionLimit = static_cast<Types::U32>(parsed);
             continue;
         }
 
@@ -571,8 +612,9 @@ int main(int argc, char** argv)
         if (std::strcmp(argument, "--display-out-interval") == 0)
         {
             if (!NeedsValue(argument, index, argc)) return 2;
-            gDisplay.intervalNanos = ParseNumber(argv[++index], valid) * 1000000ULL;
-            if (!valid) return 2;
+            const Types::U64 ms = ParseNumber(argv[++index], valid);
+            if (!valid || ms > ~Types::U64(0) / 1000000ULL) return 2;
+            gDisplay.intervalNanos = ms * 1000000ULL;
             continue;
         }
 

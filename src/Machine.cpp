@@ -31,6 +31,8 @@
 #include "Uart.hpp"
 #include "VerifiedBoot.hpp"
 
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -278,7 +280,7 @@ struct CoreRunState
 };
 
 static CpuState::Core gCores[Types::NUM_CORES];
-static bool gPowered[Types::NUM_CORES];
+static std::atomic<bool> gPowered[Types::NUM_CORES];
 static Types::U64 gFurthestPc[Types::NUM_CORES];
 static MmuMirror gMirror[Types::NUM_CORES];
 static CoreRunState gRunState[Types::NUM_CORES];
@@ -299,6 +301,7 @@ static Types::U64 gCpuGapsDropped = 0;
 static bool gTraceInstructions = false;
 static bool gTraceRing = false;
 static Types::U64 gBreakArrivals = 0;
+static Types::U64 gIdleReports = 0;
 static bool gReady = false;
 static bool gWarmBoot = false;
 static Machine::BootMode gBootMode = Machine::BootMode::Normal;
@@ -344,7 +347,10 @@ static bool RangesOverlap(Types::U64 firstStart, Types::U64 firstBytes, Types::U
 {
     if (firstBytes == 0 || secondBytes == 0) return false;
 
-    return firstStart < secondStart + secondBytes && secondStart < firstStart + firstBytes;
+    const Types::U64 firstLast = firstBytes - 1 > ~Types::U64(0) - firstStart ? ~Types::U64(0) : firstStart + (firstBytes - 1);
+    const Types::U64 secondLast = secondBytes - 1 > ~Types::U64(0) - secondStart ? ~Types::U64(0) : secondStart + (secondBytes - 1);
+
+    return firstStart <= secondLast && secondStart <= firstLast;
 }
 
 static Types::U64 AlignUp(Types::U64 value, Types::U64 alignment)
@@ -413,9 +419,12 @@ static Types::U32 AlignUp32(Types::U32 value, Types::U32 alignment)
 
 static bool NameEquals(const Types::U8* block, Types::U32 offset, Types::U32 limit, const char* text)
 {
+    if (offset >= limit) return false;
+
+    const Types::U32 available = limit - offset;
     Types::U32 index = 0;
 
-    while (offset + index < limit)
+    while (index < available)
     {
         const Types::U8 current = block[offset + index];
 
@@ -434,7 +443,7 @@ static bool NameIsMemory(const Types::U8* block, Types::U32 offset, Types::U32 l
 
     const Types::U32 span = static_cast<Types::U32>(std::strlen(Machine::MEMORY_NODE_NAME));
 
-    if (offset + span >= limit) return false;
+    if (offset >= limit || span >= limit - offset) return false;
 
     for (Types::U32 index = 0; index < span; ++index)
     {
@@ -446,7 +455,7 @@ static bool NameIsMemory(const Types::U8* block, Types::U32 offset, Types::U32 l
 
 static bool NameMatchesSpan(const Types::U8* block, Types::U32 offset, Types::U32 limit, const char* text, Types::U32 span)
 {
-    if (offset + span >= limit) return false;
+    if (offset >= limit || span >= limit - offset) return false;
 
     for (Types::U32 index = 0; index < span; ++index)
     {
@@ -487,7 +496,7 @@ static bool NodePathEquals(const Types::U8* block, Types::U32 limit, const Types
 
 static bool StringListContains(const Types::U8* block, Types::U32 offset, Types::U32 valueLength, Types::U32 limit, const char* text)
 {
-    if (offset + valueLength > limit) return false;
+    if (offset > limit || valueLength > limit - offset) return false;
 
     Types::U32 cursor = 0;
 
@@ -645,7 +654,7 @@ static Types::Status ScanDeviceTree(const Types::U8* base, const Machine::Device
     bool rootClosed = false;
     bool sawEnd = false;
 
-    while (offset + 4 <= limit)
+    while (offset <= limit && limit - offset >= 4)
     {
         const Types::U32 token = ReadBig32(structure + offset);
 
@@ -669,9 +678,10 @@ static Types::Status ScanDeviceTree(const Types::U8* base, const Machine::Device
 
             if (scan >= limit) return Types::Status::InvalidArgument;
 
-            const Types::U32 next = AlignUp32(scan + 1, 4);
+            const Types::U64 next64 = AlignUp(static_cast<Types::U64>(scan) + 1, 4);
 
-            if (next > limit) return Types::Status::InvalidArgument;
+            if (next64 > limit) return Types::Status::InvalidArgument;
+            const Types::U32 next = static_cast<Types::U32>(next64);
 
             if (depth == 1 && !edit.chosenPresent && NameEquals(structure, offset + 4, limit, Machine::CHOSEN_NODE_NAME))
             {
@@ -822,17 +832,18 @@ static Types::Status ScanDeviceTree(const Types::U8* base, const Machine::Device
         }
 
         if (token != Machine::FDT_PROP) return Types::Status::InvalidArgument;
-        if (offset + 12 > limit) return Types::Status::InvalidArgument;
+        if (limit - offset < 12) return Types::Status::InvalidArgument;
 
         const Types::U32 valueLength = ReadBig32(structure + offset + 4);
         const Types::U32 nameOffset = ReadBig32(structure + offset + 8);
 
-        if (valueLength > limit) return Types::Status::InvalidArgument;
+        if (valueLength > limit - offset - 12) return Types::Status::InvalidArgument;
         if (nameOffset >= header.stringsSize) return Types::Status::InvalidArgument;
 
-        const Types::U32 next = AlignUp32(offset + 12 + valueLength, 4);
+        const Types::U64 next64 = AlignUp(static_cast<Types::U64>(offset) + 12 + valueLength, 4);
 
-        if (next > limit) return Types::Status::InvalidArgument;
+        if (next64 > limit) return Types::Status::InvalidArgument;
+        const Types::U32 next = static_cast<Types::U32>(next64);
 
         if (insideChosen && depth == 2 && !bootargsFound &&
             NameEquals(strings, nameOffset, header.stringsSize, Machine::BOOTARGS_PROPERTY))
@@ -993,6 +1004,7 @@ static bool ReadAt(int descriptor, Types::U64 offset, void* destination, Types::
     while (done < length)
     {
         const ssize_t got = pread(descriptor, cursor + done, static_cast<std::size_t>(length - done), static_cast<off_t>(offset + done));
+        if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return false;
         done += static_cast<Types::U64>(got);
     }
@@ -1011,7 +1023,11 @@ static bool FindPartition(int descriptor, const char* wanted, Types::U64& offset
     std::memcpy(&entriesLba, header + 72, sizeof(entriesLba));
     std::memcpy(&entryCount, header + 80, sizeof(entryCount));
     std::memcpy(&entryBytes, header + 84, sizeof(entryBytes));
-    if (entryBytes < Machine::GPT_NAME_OFFSET + Machine::GPT_NAME_BYTES || entryCount > Machine::GPT_MAX_ENTRIES) return false;
+    if (entryBytes < Machine::GPT_NAME_OFFSET + Machine::GPT_NAME_BYTES || entryBytes > 4096 || entryCount > Machine::GPT_MAX_ENTRIES)
+    {
+        return false;
+    }
+    if (entriesLba > ~Types::U64(0) / Machine::DISK_BLOCK_BYTES) return false;
 
     std::vector<Types::U8> entries(static_cast<std::size_t>(entryCount) * entryBytes);
     if (!ReadAt(descriptor, entriesLba * Machine::DISK_BLOCK_BYTES, entries.data(), entries.size())) return false;
@@ -1035,6 +1051,10 @@ static bool FindPartition(int descriptor, const char* wanted, Types::U64& offset
         std::memcpy(&first, entry + 32, sizeof(first));
         std::memcpy(&last, entry + 40, sizeof(last));
         if (last < first) return false;
+        if (first > ~Types::U64(0) / Machine::DISK_BLOCK_BYTES || last - first >= ~Types::U64(0) / Machine::DISK_BLOCK_BYTES)
+        {
+            return false;
+        }
 
         offset = first * Machine::DISK_BLOCK_BYTES;
         bytes = (last - first + 1) * Machine::DISK_BLOCK_BYTES;
@@ -1064,10 +1084,13 @@ static bool ReadRecoveryImage(const char* diskPath, std::vector<Types::U8>& kern
         std::memcpy(&ramdiskBytes, header + 16, sizeof(ramdiskBytes));
         std::memcpy(&pageBytes, header + 36, sizeof(pageBytes));
 
+        const bool pageValid = pageBytes >= Machine::BOOT_IMAGE_HEADER_BYTES && (pageBytes & (pageBytes - 1u)) == 0;
         const Types::U64 kernelOffset = pageBytes;
-        const Types::U64 ramdiskOffset = kernelOffset + AlignUp(kernelBytes, pageBytes);
+        const Types::U64 alignedKernel = pageValid ? AlignUp(kernelBytes, pageBytes) : 0;
+        const Types::U64 ramdiskOffset = alignedKernel > ~Types::U64(0) - kernelOffset ? ~Types::U64(0) : kernelOffset + alignedKernel;
 
-        loaded = pageBytes != 0 && kernelBytes != 0 && ramdiskBytes != 0 && ramdiskOffset + ramdiskBytes <= bytes;
+        loaded = pageValid && kernelBytes != 0 && ramdiskBytes != 0 && ramdiskOffset <= bytes &&
+                 ramdiskBytes <= bytes - ramdiskOffset && offset <= ~Types::U64(0) - ramdiskOffset;
 
         if (loaded)
         {
@@ -1117,6 +1140,7 @@ static Types::Status ReadHead(const char* path, void* destination, Types::U64 le
     {
         const ssize_t taken = read(descriptor, cursor, remaining);
 
+        if (taken < 0 && errno == EINTR) continue;
         if (taken <= 0)
         {
             close(descriptor);
@@ -1170,6 +1194,8 @@ static void ResetDiagnostics()
 {
     gRingCount = 0;
     gRingNext = 0;
+    gBreakArrivals = 0;
+    gIdleReports = 0;
 
     Machine::ResetCpuGaps();
 
@@ -1357,7 +1383,7 @@ static void DumpBreakMemory(CpuState::Core& core)
     const Types::U64 base = byRegister ? core.x[gConfig.breakDumpRegister] : gConfig.breakDumpAddress;
     const Types::U64 total = gConfig.breakDumpBytes != 0 ? gConfig.breakDumpBytes : BREAK_DUMP_BYTES;
 
-    for (Types::U64 row = 0; row < total; row += 16)
+    for (Types::U64 row = 0; row < total;)
     {
         Types::U8 bytes[16] = {};
 
@@ -1370,6 +1396,9 @@ static void DumpBreakMemory(CpuState::Core& core)
         LOG_ERROR(Log::Category::Cpu, "  0x%010llx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
                   static_cast<unsigned long long>(base + row), bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                   bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+
+        if (total - row <= 16) break;
+        row += 16;
     }
 }
 
@@ -1567,8 +1596,6 @@ static void ServiceSecureMonitorCall(CpuState::Core& core)
     core.x[0] = static_cast<Types::U64>(static_cast<Types::I64>(Psci::RET_NOT_SUPPORTED));
 }
 
-static Types::U64 gIdleReports = 0;
-
 static void ReportIdle(const CpuState::Core& core, const char* outcome, Types::U64 deadline, Types::U64 now)
 {
     if (gIdleReports >= IDLE_REPORT_LIMIT) return;
@@ -1666,7 +1693,7 @@ static bool SaveCpuState(Snapshot::Writer& writer)
 
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        const Types::U8 powered = gPowered[index] ? 1 : 0;
+        const Types::U8 powered = gPowered[index].load(std::memory_order_acquire) ? 1 : 0;
 
         if (!writer.WriteBytes(&powered, 1)) return false;
     }
@@ -1688,27 +1715,34 @@ static bool LoadCpuState(Snapshot::Reader& reader)
     if (coreCount != Types::NUM_CORES) return false;
     if (stateBytes != sizeof(CpuState::Core)) return false;
 
+    std::vector<CpuState::Core> loadedCores(Types::NUM_CORES);
+    Types::U8 loadedPowered[Types::NUM_CORES] = {};
+    Types::U64 loadedFurthest[Types::NUM_CORES] = {};
+
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        if (!reader.ReadBytes(&gCores[index], sizeof(CpuState::Core))) return false;
+        if (!reader.ReadBytes(&loadedCores[index], sizeof(CpuState::Core))) return false;
     }
 
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        Types::U8 powered = 0;
-
-        if (!reader.ReadBytes(&powered, 1)) return false;
-
-        gPowered[index] = powered != 0;
+        if (!reader.ReadBytes(&loadedPowered[index], 1)) return false;
     }
 
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        if (!reader.ReadU64(gFurthestPc[index])) return false;
+        if (!reader.ReadU64(loadedFurthest[index])) return false;
     }
 
     Machine::InvalidateMmuMirror();
     ResetDiagnostics();
+
+    for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+    {
+        gCores[index] = loadedCores[index];
+        gPowered[index].store(loadedPowered[index] != 0, std::memory_order_release);
+        gFurthestPc[index] = loadedFurthest[index];
+    }
 
     return true;
 }
@@ -1738,7 +1772,7 @@ void Machine::SetCorePowered(Types::U32 coreIndex, bool powered)
 {
     if (coreIndex >= Types::NUM_CORES) return;
 
-    gPowered[coreIndex] = powered;
+    gPowered[coreIndex].store(powered, std::memory_order_release);
     gRunState[coreIndex].halted = false;
     gRunState[coreIndex].haltedOnEvent = false;
     gRunState[coreIndex].barrenIdles = 0;
@@ -2037,6 +2071,8 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
 
             if (known) continue;
 
+            if (additionNameCount >= Machine::MAX_ADDITION_NAMES) return Types::Status::OutOfMemory;
+
             additionNames[additionNameCount] = wanted;
             additionNameAppended[additionNameCount] = false;
             additionNameOffset[additionNameCount] = 0;
@@ -2073,6 +2109,8 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
         }
 
         if (known) continue;
+
+        if (additionNameCount >= Machine::MAX_ADDITION_NAMES) return Types::Status::OutOfMemory;
 
         additionNames[additionNameCount] = PROPERTY_LINKS[link].property;
         additionNameAppended[additionNameCount] = false;
@@ -2538,14 +2576,24 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
 
     SortSplices(splices, spliceCount);
 
-    Types::U32 newStructSize = header.structSize;
+    Types::U64 newStructSize64 = header.structSize;
 
     for (Types::U32 index = 0; index < spliceCount; ++index)
     {
-        newStructSize = newStructSize + splices[index].length - (splices[index].end - splices[index].start);
+        if (splices[index].end < splices[index].start || splices[index].end > header.structSize)
+        {
+            return Types::Status::InvalidArgument;
+        }
+
+        const Types::U64 removed = splices[index].end - splices[index].start;
+        if (removed > newStructSize64) return Types::Status::InvalidArgument;
+        newStructSize64 -= removed;
+        if (splices[index].length > 0xFFFFFFFFull - newStructSize64) return Types::Status::OutOfMemory;
+        newStructSize64 += splices[index].length;
     }
 
-    const Types::U32 newStringsSize = header.stringsSize + appended;
+    if (appended > 0xFFFFFFFFull - header.stringsSize) return Types::Status::OutOfMemory;
+    const Types::U64 newStringsSize64 = static_cast<Types::U64>(header.stringsSize) + appended;
     const Types::U32 reserveSize = header.structOffset - header.reserveMapOffset;
     Types::U32 reserveEnd = 0;
     if (protectedSize)
@@ -2563,11 +2611,19 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
         if (reserveEnd + 16 > reserveSize) return Types::Status::InvalidArgument;
     }
     const Types::U32 newReserveOffset = Machine::FDT_HEADER_BYTES;
-    const Types::U32 newStructOffset = AlignUp32(newReserveOffset + reserveSize + (protectedSize ? 16 : 0), 8);
-    const Types::U32 newStringsOffset = newStructOffset + newStructSize;
-    const Types::U32 newTotalSize = newStringsOffset + newStringsSize;
+    const Types::U64 newStructOffset64 = AlignUp(static_cast<Types::U64>(newReserveOffset) + reserveSize + (protectedSize ? 16ull : 0ull), 8);
+    if (newStructOffset64 > 0xFFFFFFFFull || newStructSize64 > 0xFFFFFFFFull - newStructOffset64) return Types::Status::OutOfMemory;
+    const Types::U64 newStringsOffset64 = newStructOffset64 + newStructSize64;
+    if (newStringsSize64 > 0xFFFFFFFFull - newStringsOffset64) return Types::Status::OutOfMemory;
+    const Types::U64 newTotalSize64 = newStringsOffset64 + newStringsSize64;
 
-    if (newTotalSize > destinationCapacity) return Types::Status::OutOfMemory;
+    if (newTotalSize64 > 0xFFFFFFFFull || newTotalSize64 > destinationCapacity) return Types::Status::OutOfMemory;
+
+    const Types::U32 newStructSize = static_cast<Types::U32>(newStructSize64);
+    const Types::U32 newStringsSize = static_cast<Types::U32>(newStringsSize64);
+    const Types::U32 newStructOffset = static_cast<Types::U32>(newStructOffset64);
+    const Types::U32 newStringsOffset = static_cast<Types::U32>(newStringsOffset64);
+    const Types::U32 newTotalSize = static_cast<Types::U32>(newTotalSize64);
 
     Types::U8* out = static_cast<Types::U8*>(destination);
 
@@ -2679,7 +2735,7 @@ bool Machine::InitrdPlacementFits(Types::U64 ramBase, Types::U64 ramSize, Types:
     if (initrdBytes == 0) return false;
     if (initrdStart < ramBase) return false;
     if (initrdStart + initrdBytes < initrdStart) return false;
-    if (initrdStart + initrdBytes > ramBase + ramSize) return false;
+    if (initrdStart - ramBase > ramSize || initrdBytes > ramSize - (initrdStart - ramBase)) return false;
     if (RangesOverlap(initrdStart, initrdBytes, kernelStart, kernelBytes)) return false;
     if (RangesOverlap(initrdStart, initrdBytes, dtbStart, dtbBytes)) return false;
 
@@ -2861,7 +2917,7 @@ Types::Status Machine::Initialise(const Machine::Config& config)
     for (Types::U32 index = 0; index < config.coreCount; ++index)
     {
         CpuState::Reset(gCores[index], index);
-        gPowered[index] = index == 0;
+        gPowered[index].store(index == 0, std::memory_order_release);
         Gic::SetCoreMpidr(index, Types::U64(index) << 8);
     }
 
@@ -2903,7 +2959,9 @@ Types::Status Machine::Initialise(const Machine::Config& config)
 
         const Types::U64 reserved = gBoot.header.imageSize != 0 ? gBoot.header.imageSize : gBoot.imageBytes;
 
-        if (gBoot.loadAddress + reserved > config.ramBase + config.ramSize)
+        if (gBoot.loadAddress < config.ramBase || gBoot.loadAddress - config.ramBase > config.ramSize ||
+            reserved > config.ramSize - (gBoot.loadAddress - config.ramBase) ||
+            gBoot.imageBytes > config.ramSize - (gBoot.loadAddress - config.ramBase))
         {
             return Fail(Machine::Stage::Image, "kernel image does not fit in the configured guest RAM");
         }
@@ -2981,6 +3039,11 @@ Types::Status Machine::Initialise(const Machine::Config& config)
         if (dtbSourceBytes < Machine::FDT_HEADER_BYTES)
         {
             return Fail(Machine::Stage::Image, "devicetree blob is too short to hold a header");
+        }
+
+        if (dtbSourceBytes > 64ull * 1024ull * 1024ull)
+        {
+            return Fail(Machine::Stage::Image, "devicetree blob exceeds the 64 MiB limit");
         }
 
         dtbCapacity = dtbSourceBytes + std::strlen(commandLine) + Machine::FDT_GROWTH_SLACK;
@@ -3236,7 +3299,7 @@ void Machine::Shutdown()
 
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        gPowered[index] = false;
+        gPowered[index].store(false, std::memory_order_release);
         CpuState::Reset(gCores[index], index);
     }
 
@@ -3398,7 +3461,7 @@ bool Machine::CorePowered(Types::U32 coreIndex)
 {
     if (coreIndex >= Types::NUM_CORES) return false;
 
-    return gPowered[coreIndex];
+    return gPowered[coreIndex].load(std::memory_order_acquire);
 }
 
 CpuState::Core& Machine::CoreAt(Types::U32 coreIndex)
@@ -3412,7 +3475,7 @@ Types::Status Machine::PowerOnCore(Types::U32 coreIndex, Types::U64 entryPoint, 
 {
     if (coreIndex >= Types::NUM_CORES || coreIndex >= gConfig.coreCount) return Types::Status::InvalidArgument;
 
-    if (gPowered[coreIndex]) return Types::Status::Unsupported;
+    if (gPowered[coreIndex].load(std::memory_order_acquire)) return Types::Status::Unsupported;
 
     CpuState::Core& core = gCores[coreIndex];
 
@@ -3427,7 +3490,7 @@ Types::Status Machine::PowerOnCore(Types::U32 coreIndex, Types::U64 entryPoint, 
 
     Clock::ParkCore(coreIndex);
 
-    gPowered[coreIndex] = true;
+    gPowered[coreIndex].store(true, std::memory_order_release);
 
     SyncMmuContext(core);
 
@@ -3441,7 +3504,7 @@ Types::Status Machine::PowerOffCore(Types::U32 coreIndex)
 {
     if (coreIndex >= Types::NUM_CORES) return Types::Status::InvalidArgument;
 
-    gPowered[coreIndex] = false;
+    gPowered[coreIndex].store(false, std::memory_order_release);
     gRunState[coreIndex].halted = false;
     gRunState[coreIndex].haltedOnEvent = false;
     gRunState[coreIndex].barrenIdles = 0;
@@ -3601,7 +3664,7 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
         return result;
     }
 
-    if (!gPowered[coreIndex])
+    if (!gPowered[coreIndex].load(std::memory_order_acquire))
     {
         result.status = Types::Status::Ok;
         result.exitReason = Types::EXIT_HALT;
@@ -3914,7 +3977,7 @@ Types::U32 Machine::PoweredCoreCount()
 
     for (Types::U32 index = 0; index < gConfig.coreCount && index < Types::NUM_CORES; ++index)
     {
-        if (gPowered[index]) count = count + 1;
+        if (gPowered[index].load(std::memory_order_acquire)) count = count + 1;
     }
 
     return count;
@@ -4048,7 +4111,7 @@ Machine::RunResult Machine::RunSystem(Types::U64 maxInstructions)
 
         for (Types::U32 index = 0; index < coreCount; ++index)
         {
-            if (!gPowered[index])
+            if (!gPowered[index].load(std::memory_order_acquire))
             {
                 Clock::ParkCore(index);
                 continue;
@@ -4110,7 +4173,7 @@ Machine::RunResult Machine::RunSystem(Types::U64 maxInstructions)
 
             if (sliceResult.exitReason == Types::EXIT_NONE) continue;
 
-            if (sliceResult.exitReason == Types::EXIT_HALT && !gPowered[index])
+            if (sliceResult.exitReason == Types::EXIT_HALT && !gPowered[index].load(std::memory_order_acquire))
             {
                 LOG_INFO(Log::Category::Cpu, "machine: core %u powered off at 0x%016llx", index,
                          static_cast<unsigned long long>(sliceResult.lastPc));

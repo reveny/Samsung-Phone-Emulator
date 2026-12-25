@@ -74,15 +74,15 @@ static constexpr const char* ARM32_CORE_MASK_ENV = "DM2Q_ARM32_CORE_MASK";
 static char gError[512];
 static std::atomic<Types::U64> gExits;
 static std::atomic<Types::U64> gMmioExits;
-static Types::U64 gSysExits;
-static Types::U64 gWaitExits;
-static Types::U64 gCanceledExits;
-static Types::U64 gMonitorExits;
-static Types::U64 gBreakpointExits;
-static Types::U64 gFastReturnExits;
-static Types::U64 gLockWaitNanos;
-static Types::U64 gPauseWaitNanos;
-static Types::U64 gInterpretNanos;
+static std::atomic<Types::U64> gSysExits{0};
+static std::atomic<Types::U64> gWaitExits{0};
+static std::atomic<Types::U64> gCanceledExits{0};
+static std::atomic<Types::U64> gMonitorExits{0};
+static std::atomic<Types::U64> gBreakpointExits{0};
+static std::atomic<Types::U64> gFastReturnExits{0};
+static std::atomic<Types::U64> gLockWaitNanos{0};
+static std::atomic<Types::U64> gPauseWaitNanos{0};
+static std::atomic<Types::U64> gInterpretNanos{0};
 static Types::U32 gUnsupportedMonitorCalls;
 static Types::U32 gFailedMonitorCalls;
 static mach_timebase_info_data_t gTimebase = { 125, 3 };
@@ -90,7 +90,9 @@ static Types::U64 gRunStartTicks;
 
 static Types::U64 TicksToNanos(Types::U64 ticks)
 {
-    return ticks * gTimebase.numer / gTimebase.denom;
+    if (gTimebase.denom == 0) return 0;
+    const unsigned __int128 wide = static_cast<unsigned __int128>(ticks) * gTimebase.numer;
+    return static_cast<Types::U64>(wide / gTimebase.denom);
 }
 
 static bool ConcurrentRegion(Types::U32 index)
@@ -292,9 +294,12 @@ static void Interrupt(void*, Types::U32 core, Types::U32 interrupt, bool level)
     {
         if (level)
         {
-            std::snprintf(gError, sizeof(gError), "unexpected software PPI %u for core %u", interrupt, core);
-            gFailed.store(true);
+            if (!gFailed.exchange(true))
+            {
+                std::snprintf(gError, sizeof(gError), "unexpected software PPI %u for core %u", interrupt, core);
+            }
             gStop.store(true);
+            gWake.notify_all();
         }
         return;
     }
@@ -307,20 +312,29 @@ Types::U64 Hvf::RedistributorBase() { return REDISTRIBUTOR_BASE; }
 
 static bool ProtectMemory(Types::U64 address, Types::U64 size, bool writable)
 {
+    if (size == 0) return true;
     const hv_memory_flags_t flags = HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0);
     if (!Check(hv_vm_protect(address, size, flags), "RKP memory protection")) return false;
-    for (Types::U64 page = address & ~(GUEST_PAGE_BYTES - 1); page < address + size; page += GUEST_PAGE_BYTES)
+    const Types::U64 firstPage = address & ~(GUEST_PAGE_BYTES - 1);
+    const Types::U64 endOffset = size - 1;
+    const Types::U64 lastAddress = address > ~Types::U64(0) - endOffset ? ~Types::U64(0) : address + endOffset;
+    const Types::U64 lastPage = lastAddress & ~(GUEST_PAGE_BYTES - 1);
+    for (Types::U64 page = firstPage;; page += GUEST_PAGE_BYTES)
     {
         if (writable) gReadOnlyPages.erase(page);
         else gReadOnlyPages.insert(page);
+        if (page == lastPage) break;
     }
     return true;
 }
 
 Types::Status Hvf::Initialise(Types::U32 coreCount)
 {
+    if (coreCount == 0 || coreCount > Types::NUM_CORES) return Types::Status::InvalidArgument;
     gStop.store(false);
     gFailed.store(false);
+    gPauseRequested.store(false);
+    gSnapshotRequested.store(false);
     gError[0] = 0;
     gCount = coreCount;
     gExits = gMmioExits = gSysExits = 0;
@@ -336,6 +350,8 @@ Types::Status Hvf::Initialise(Types::U32 coreCount)
     gGicRestored = false;
     gParkedCores = 0;
     gReadOnlyPages.clear();
+    gGicImage.clear();
+    for (Types::U32 i = 0; i < Types::NUM_CORES; ++i) gImages[i] = {};
     hv_vm_config_t config = hv_vm_config_create();
     uint32_t maxIpa = 0;
     bool ok = Check(hv_vm_config_get_max_ipa_size(&maxIpa), "query IPA size");
@@ -759,7 +775,7 @@ static bool LoadHvf(Snapshot::Reader& reader)
         if (!reader.ReadBytes(&gImages[index], sizeof(CoreImage))) return false;
     if (!reader.ReadU64(gicBytes)) return false;
     gGicImage.resize(gicBytes);
-    if (!reader.ReadBytes(gGicImage.data(), gicBytes) || !reader.ReadU64(pages)) return false;
+    if ((gicBytes != 0 && !reader.ReadBytes(gGicImage.data(), gicBytes)) || !reader.ReadU64(pages)) return false;
     gReadOnlyPages.clear();
     for (Types::U64 index = 0; index < pages; ++index)
     {
@@ -791,7 +807,11 @@ static bool CaptureGic()
         ok = hv_gic_state_get_data(state, gGicImage.data()) == HV_SUCCESS;
     }
     os_release(state);
-    if (!ok) LOG_ERROR(Log::Category::Machine, "hvf: the GIC state could not be serialised");
+    if (!ok)
+    {
+        gGicImage.clear();
+        LOG_ERROR(Log::Category::Machine, "hvf: the GIC state could not be serialised");
+    }
     return ok;
 }
 
@@ -945,7 +965,7 @@ static void RunCore(Types::U32 index)
         while (true)
         {
             ran = Check(hv_vcpu_run(native.id), "run vCPU");
-            while (ran && !gStop.load() && IsNativeReturn(native, index))
+            while (ran && !gStop.load() && !gPauseRequested.load() && IsNativeReturn(native, index))
             {
                 ++gFastReturnExits;
                 if (!Arm32Hvf::HandleReturn(native.id, Machine::CoreAt(index)))
@@ -958,7 +978,7 @@ static void RunCore(Types::U32 index)
             }
             region = Mmio::NO_INDEX;
             kind = ran ? ClassifyExit(native.exit, region) : ExitStats::Kind::Other;
-            if (!ran || gStop.load() || kind != ExitStats::Kind::Mmio || !ConcurrentRegion(region)) break;
+            if (!ran || gStop.load() || gPauseRequested.load() || kind != ExitStats::Kind::Mmio || !ConcurrentRegion(region)) break;
             ExitStats::RecordUnlocked(kind);
             if (!HandleExit(native, index, region, false))
             {
@@ -1059,7 +1079,8 @@ Machine::RunResult Hvf::Run(Types::U64 instructionBudget, Machine::SliceHook hoo
     gArm32StopTheWorld = std::getenv(ARM32_STOP_THE_WORLD_ENV) != nullptr;
     const char* maskText = std::getenv(ARM32_CORE_MASK_ENV);
     gArm32CoreMask = maskText != nullptr ? static_cast<Types::U32>(std::strtoul(maskText, nullptr, 16)) : ARM32_DEFAULT_CORE_MASK;
-    if (gArm32StopTheWorld || (gArm32CoreMask & ((1u << gCount) - 1u)) == 0) gArm32CoreMask = 1u;
+    const Types::U32 allCoresMask = gCount >= 32 ? ~Types::U32(0) : ((1u << gCount) - 1u);
+    if (gArm32StopTheWorld || (gArm32CoreMask & allCoresMask) == 0) gArm32CoreMask = 1u;
     Mmu::SetValidatedCaching(Machine::ActiveConfig().interpretArm32 && !gArm32StopTheWorld);
     if (Machine::ActiveConfig().interpretArm32)
         LOG_INFO(Log::Category::Machine, "hvf: ARM32 interpreter runs %s on core mask 0x%x",
@@ -1123,15 +1144,15 @@ Machine::RunResult Hvf::Run(Types::U64 instructionBudget, Machine::SliceHook hoo
     result.lastPc = Machine::CoreAt(0).pc;
     result.poweredCores = Machine::PoweredCoreCount();
     LOG_INFO(Log::Category::Machine, "hvf: exits=%llu mmio=%llu sysreg=%llu guest_ns=%llu",
-        static_cast<unsigned long long>(gExits), static_cast<unsigned long long>(gMmioExits),
-        static_cast<unsigned long long>(gSysExits), static_cast<unsigned long long>(result.guestNanos));
+        static_cast<unsigned long long>(gExits.load()), static_cast<unsigned long long>(gMmioExits.load()),
+        static_cast<unsigned long long>(gSysExits.load()), static_cast<unsigned long long>(result.guestNanos));
     LOG_INFO(Log::Category::Machine,
         "hvf: wfx=%llu canceled=%llu monitor=%llu breakpoint=%llu fast_return=%llu lock_wait_ms=%llu arm32_pause_ms=%llu arm32_run_ms=%llu",
-        static_cast<unsigned long long>(gWaitExits), static_cast<unsigned long long>(gCanceledExits),
-        static_cast<unsigned long long>(gMonitorExits), static_cast<unsigned long long>(gBreakpointExits),
-        static_cast<unsigned long long>(gFastReturnExits),
-        static_cast<unsigned long long>(gLockWaitNanos / 1000000), static_cast<unsigned long long>(gPauseWaitNanos / 1000000),
-        static_cast<unsigned long long>(gInterpretNanos / 1000000));
+        static_cast<unsigned long long>(gWaitExits.load()), static_cast<unsigned long long>(gCanceledExits.load()),
+        static_cast<unsigned long long>(gMonitorExits.load()), static_cast<unsigned long long>(gBreakpointExits.load()),
+        static_cast<unsigned long long>(gFastReturnExits.load()),
+        static_cast<unsigned long long>(gLockWaitNanos.load() / 1000000), static_cast<unsigned long long>(gPauseWaitNanos.load() / 1000000),
+        static_cast<unsigned long long>(gInterpretNanos.load() / 1000000));
     ReportMonitorCalls();
     ExitStats::Report();
     return result;

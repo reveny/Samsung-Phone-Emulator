@@ -124,9 +124,9 @@ static Types::U64 CountOf(Types::U32 coreIndex, Timer::Id id)
 static bool ChannelPending(Types::U32 coreIndex, Timer::Id id)
 {
     const TimerChannel& channel = ChannelOf(coreIndex, id);
-    if ((channel.ctl.load(std::memory_order_relaxed) & Timer::CTL_ENABLE) == 0) return false;
+    if ((channel.ctl.load(std::memory_order_acquire) & Timer::CTL_ENABLE) == 0) return false;
 
-    return CountOf(coreIndex, id) >= channel.cval.load(std::memory_order_relaxed);
+    return CountOf(coreIndex, id) >= channel.cval.load(std::memory_order_acquire);
 }
 
 static const RegisterDescriptor* FindDescriptor(Types::U32 packedEncoding)
@@ -243,6 +243,7 @@ Types::U64 Timer::TicksToNanos(Types::U64 ticks)
     unsigned __int128 wide = static_cast<unsigned __int128>(ticks) * NANOS_PER_SECOND;
     unsigned __int128 rounded = (wide + (Timer::CNTFRQ_HZ - 1)) / Timer::CNTFRQ_HZ;
 
+    if (rounded >= static_cast<unsigned __int128>(Timer::NO_DEADLINE)) return Timer::NO_DEADLINE;
     return static_cast<Types::U64>(rounded);
 }
 
@@ -262,7 +263,7 @@ void Timer::UpdateCore(Types::U32 coreIndex)
     {
         const Timer::Id id = static_cast<Timer::Id>(slot);
         TimerChannel& channel = coreTimers[coreIndex].channels[slot];
-        const bool masked = (channel.ctl.load(std::memory_order_relaxed) & Timer::CTL_IMASK) != 0;
+        const bool masked = (channel.ctl.load(std::memory_order_acquire) & Timer::CTL_IMASK) != 0;
         const bool level = ChannelPending(coreIndex, id) && !masked;
 
         channel.output.store(level, std::memory_order_relaxed);
@@ -289,16 +290,24 @@ Types::U64 Timer::NextDeadlineNanos()
         {
             const Timer::Id id = static_cast<Timer::Id>(slot);
             const TimerChannel& channel = coreTimers[coreIndex].channels[slot];
-            const Types::U64 control = channel.ctl.load(std::memory_order_relaxed);
+            const Types::U64 control = channel.ctl.load(std::memory_order_acquire);
 
             if ((control & Timer::CTL_ENABLE) == 0) continue;
             if ((control & Timer::CTL_IMASK) != 0) continue;
 
             if (ChannelPending(coreIndex, id)) return Clock::GuestNanos();
 
-            const Types::U64 compare = channel.cval.load(std::memory_order_relaxed);
+            const Types::U64 compare = channel.cval.load(std::memory_order_acquire);
             Types::U64 physicalTarget = compare;
-            if (id == Timer::Id::Virtual || id == Timer::Id::HypVirtual) physicalTarget = compare + OffsetOf(coreIndex);
+            if (id == Timer::Id::Virtual || id == Timer::Id::HypVirtual)
+            {
+                const Types::U64 physicalNow = Clock::CounterValue();
+                const Types::U64 virtualNow = physicalNow - OffsetOf(coreIndex);
+                if (virtualNow >= compare) return Clock::GuestNanos();
+                const Types::U64 delta = compare - virtualNow;
+                if (delta > ~Types::U64(0) - physicalNow) continue;
+                physicalTarget = physicalNow + delta;
+            }
 
             const Types::U64 deadline = Timer::TicksToNanos(physicalTarget);
             if (deadline < earliest) earliest = deadline;
@@ -321,19 +330,27 @@ Types::U64 Timer::NextFutureDeadlineNanos()
         {
             const Timer::Id id = static_cast<Timer::Id>(slot);
             const TimerChannel& channel = coreTimers[coreIndex].channels[slot];
-            const Types::U64 control = channel.ctl.load(std::memory_order_relaxed);
+            const Types::U64 control = channel.ctl.load(std::memory_order_acquire);
 
             if ((control & Timer::CTL_ENABLE) == 0) continue;
             if ((control & Timer::CTL_IMASK) != 0) continue;
             if (ChannelPending(coreIndex, id)) continue;
 
-            const Types::U64 compare = channel.cval.load(std::memory_order_relaxed);
+            const Types::U64 compare = channel.cval.load(std::memory_order_acquire);
             Types::U64 physicalTarget = compare;
-            if (id == Timer::Id::Virtual || id == Timer::Id::HypVirtual) physicalTarget = compare + OffsetOf(coreIndex);
+            if (id == Timer::Id::Virtual || id == Timer::Id::HypVirtual)
+            {
+                const Types::U64 physicalNow = Clock::CounterValue();
+                const Types::U64 virtualNow = physicalNow - OffsetOf(coreIndex);
+                if (virtualNow >= compare) continue;
+                const Types::U64 delta = compare - virtualNow;
+                if (delta > ~Types::U64(0) - physicalNow) continue;
+                physicalTarget = physicalNow + delta;
+            }
 
             const Types::U64 deadline = Timer::TicksToNanos(physicalTarget);
 
-            if (deadline <= now) continue;
+            if (deadline == Timer::NO_DEADLINE || deadline <= now) continue;
             if (deadline < earliest) earliest = deadline;
         }
     }
@@ -383,7 +400,7 @@ void Timer::WriteControl(Types::U32 coreIndex, Timer::Id id, Types::U64 value)
 {
     if (!IsValidChannel(coreIndex, id)) return;
 
-    ChannelOf(coreIndex, id).ctl.store(value & Timer::CTL_WRITE_MASK, std::memory_order_relaxed);
+    ChannelOf(coreIndex, id).ctl.store(value & Timer::CTL_WRITE_MASK, std::memory_order_release);
     Timer::UpdateCore(coreIndex);
 }
 
@@ -391,7 +408,7 @@ void Timer::WriteCompare(Types::U32 coreIndex, Timer::Id id, Types::U64 value)
 {
     if (!IsValidChannel(coreIndex, id)) return;
 
-    ChannelOf(coreIndex, id).cval.store(value, std::memory_order_relaxed);
+    ChannelOf(coreIndex, id).cval.store(value, std::memory_order_release);
     Timer::UpdateCore(coreIndex);
 }
 
@@ -409,7 +426,7 @@ void Timer::WriteTimerValue(Types::U32 coreIndex, Timer::Id id, Types::I32 value
     if (!IsValidChannel(coreIndex, id)) return;
 
     const Types::U64 offset = static_cast<Types::U64>(static_cast<Types::I64>(value));
-    ChannelOf(coreIndex, id).cval.store(CountOf(coreIndex, id) + offset, std::memory_order_relaxed);
+    ChannelOf(coreIndex, id).cval.store(CountOf(coreIndex, id) + offset, std::memory_order_release);
     Timer::UpdateCore(coreIndex);
 }
 

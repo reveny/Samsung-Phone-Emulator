@@ -171,13 +171,24 @@ static Types::U32 ReleaseHeld(Types::U32 pid, Fastrpc::Reply* replies, Types::U3
     return count;
 }
 
+static bool AddIova(Types::U64 iova, Types::U64 delta, Types::U64& out)
+{
+    const Types::U64 offset = iova & Fastrpc::IOVA_MASK;
+    if (delta > Fastrpc::IOVA_MASK - offset) return false;
+    out = (iova & ~Fastrpc::IOVA_MASK) | (offset + delta);
+    return true;
+}
+
 static bool CopyIova(Types::U64 iova, Types::U8* bytes, Types::U32 length, bool write)
 {
+    if (!bytes && length != 0) return false;
+
     const Types::U32 bank = static_cast<Types::U32>(iova >> Fastrpc::CONTEXT_BANK_SHIFT);
     const Types::U64 base = iova & Fastrpc::IOVA_MASK;
     Types::U32 done = 0;
 
     if (bank > Fastrpc::CONTEXT_BANK_MASK) return false;
+    if (static_cast<Types::U64>(length) > Fastrpc::IOVA_MASK - base + 1ull) return false;
 
     while (done < length)
     {
@@ -208,10 +219,14 @@ static bool DecodeArguments(const Types::U8* message, Types::U32 scalars, Argume
     Types::U8 list[Fastrpc::MAX_ARGUMENTS * Fastrpc::INVOKE_BUF_BYTES];
 
     if (base == 0 || total == 0 || total > Fastrpc::MAX_ARGUMENTS) return false;
-    if (!CopyIova(base, remote, total * Fastrpc::REMOTE_ARG_BYTES, false)) return false;
-    if (!CopyIova(base + total * Fastrpc::REMOTE_ARG_BYTES, list, total * Fastrpc::INVOKE_BUF_BYTES, false)) return false;
 
-    const Types::U64 pages = base + total * (Fastrpc::REMOTE_ARG_BYTES + Fastrpc::INVOKE_BUF_BYTES);
+    Types::U64 listAddress = 0;
+    Types::U64 pages = 0;
+    if (!AddIova(base, static_cast<Types::U64>(total) * Fastrpc::REMOTE_ARG_BYTES, listAddress)) return false;
+    if (!AddIova(base, static_cast<Types::U64>(total) * (Fastrpc::REMOTE_ARG_BYTES + Fastrpc::INVOKE_BUF_BYTES), pages)) return false;
+
+    if (!CopyIova(base, remote, total * Fastrpc::REMOTE_ARG_BYTES, false)) return false;
+    if (!CopyIova(listAddress, list, total * Fastrpc::INVOKE_BUF_BYTES, false)) return false;
 
     arguments = {};
     arguments.count = buffers;
@@ -230,13 +245,16 @@ static bool DecodeArguments(const Types::U8* message, Types::U32 scalars, Argume
         Types::U8 page[Fastrpc::PHY_PAGE_BYTES];
 
         if (pageCount != 1 || pageIndex > total) return false;
-        if (!CopyIova(pages + pageIndex * Fastrpc::PHY_PAGE_BYTES, page, sizeof(page), false)) return false;
+
+        Types::U64 pageEntryAddress = 0;
+        if (!AddIova(pages, static_cast<Types::U64>(pageIndex) * Fastrpc::PHY_PAGE_BYTES, pageEntryAddress)) return false;
+        if (!CopyIova(pageEntryAddress, page, sizeof(page), false)) return false;
 
         const Types::U64 offset = pointer & (Fastrpc::PAGE_BYTES - 1u);
+        const Types::U64 pageSize = Load64(page + 8);
 
-        if (offset + length > Load64(page + 8)) return false;
-
-        arguments.address[index] = Load64(page) + offset;
+        if (length > pageSize || offset > pageSize - length) return false;
+        if (!AddIova(Load64(page), offset, arguments.address[index])) return false;
     }
 
     return true;
@@ -286,6 +304,25 @@ static bool ReadRequest(const Types::U8* message, Types::U32 length, Types::U32 
     return reader(message, scalars, arguments, request);
 }
 
+static bool AllocateHandle(Types::U32 pid, Types::U32& outHandle)
+{
+    Types::U32 candidate = gNextHandle >= Fastrpc::FIRST_MODULE_HANDLE ? gNextHandle : Fastrpc::FIRST_MODULE_HANDLE;
+
+    for (Types::U32 attempt = 0; attempt <= Fastrpc::MAX_MODULES; ++attempt)
+    {
+        if (FindModule(pid, candidate) == nullptr)
+        {
+            outHandle = candidate;
+            gNextHandle = candidate == 0xFFFFFFFFu ? Fastrpc::FIRST_MODULE_HANDLE : candidate + 1u;
+            return true;
+        }
+
+        candidate = candidate == 0xFFFFFFFFu ? Fastrpc::FIRST_MODULE_HANDLE : candidate + 1u;
+    }
+
+    return false;
+}
+
 static Types::U32 OpenModule(Types::U32 pid, const Types::U8* message, Types::U32 length, Types::U32 scalars)
 {
     Arguments arguments = {};
@@ -309,9 +346,10 @@ static Types::U32 OpenModule(Types::U32 pid, const Types::U8* message, Types::U3
     Fastrpc::Module* module = FreeModule();
     Types::U8 primary[Fastrpc::PRIMARY_BYTES];
     Types::U8 terminator = 0;
-    const Types::U32 handle = gNextHandle;
+    Types::U32 handle = 0;
 
     if (module == nullptr) return Fastrpc::REMOTE_FAILURE;
+    if (!AllocateHandle(pid, handle)) return Fastrpc::REMOTE_FAILURE;
 
     Store32(primary, handle);
     Store32(primary + 4, 0);
@@ -322,7 +360,6 @@ static Types::U32 OpenModule(Types::U32 pid, const Types::U8* message, Types::U3
     module->pid = pid;
     module->handle = handle;
     module->used = 1;
-    ++gNextHandle;
 
     LOG_INFO(Log::Category::Device, "fastrpc: pid %u opened the built-in '%s' as remote handle 0x%x", pid, request.name, handle);
 

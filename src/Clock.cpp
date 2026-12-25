@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <ctime>
+#include <mutex>
 
 namespace
 {
@@ -37,6 +38,7 @@ namespace
     std::atomic<Types::U64> gCorePosition[Types::NUM_CORES];
     std::atomic<Types::U64> gConcurrentFloor{0};
     std::atomic<Types::U32> gActiveCore{0};
+    std::mutex gStateMutex;
 
     Types::U64 ElapsedRetired()
     {
@@ -75,6 +77,7 @@ namespace
 
     void PublishState(const StateSnapshot& state)
     {
+        std::lock_guard<std::mutex> guard(gStateMutex);
         Types::U64 sequence = gStateSequence.load(std::memory_order_relaxed);
         gStateSequence.store(sequence + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
@@ -291,6 +294,7 @@ Types::U64 Clock::SkipTo(Types::U64 targetNanos)
 
     for (Types::U32 attempt = 0; attempt < SKIP_ROUNDING_ATTEMPTS && reached < targetNanos; ++attempt)
     {
+        if (required == U64_MAX_VALUE) break;
         required = required + 1;
         RaiseRetiredTo(required);
         reached = Clock::GuestNanos();

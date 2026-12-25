@@ -2,6 +2,7 @@
 #include "Memory.hpp"
 #include "Mmio.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -157,13 +158,13 @@ struct ThreadCache
 };
 
 alignas(64) static thread_local ThreadCache threadCache;
-static bool validatedCaching = false;
+static std::atomic<bool> validatedCaching{false};
 static thread_local std::mutex* threadDeviceLock = nullptr;
 static thread_local bool threadAccessSecure = true;
 
 __attribute__((always_inline)) static inline bool GuardHolds(const CacheGuard& guard)
 {
-    if (!validatedCaching) return true;
+    if (!validatedCaching.load(std::memory_order_acquire)) return true;
     if (guard.leaf == nullptr) return false;
     if (__atomic_load_n(guard.leaf, __ATOMIC_RELAXED) != guard.leafValue) return false;
     if (guard.parent == nullptr) return true;
@@ -451,7 +452,7 @@ static void TlbInvalidateRegime(Types::U16 owner, Types::GuestPhys lowBase, Type
 
 static bool UpdateDescriptor(Types::GuestPhys descriptorAddress, Types::U64 setBits, Types::U64 clearBits, Types::U64& descriptor)
 {
-    if (!validatedCaching) FastInvalidate();
+    if (!validatedCaching.load(std::memory_order_acquire)) FastInvalidate();
 
     Types::U64* host = static_cast<Types::U64*>(Memory::ResolveHost(descriptorAddress, sizeof(Types::U64)));
 
@@ -630,7 +631,7 @@ static bool WalkTables(const Mmu::Context& context, Types::U64 tableRegister, Ty
         entry.memoryAttributes = memoryAttributes;
         entry.userExecuteNever = ((descriptor & DESCRIPTOR_USER_EXECUTE_NEVER) != 0) || tableUserExecuteNever;
         entry.privilegedExecuteNever = ((descriptor & DESCRIPTOR_PRIVILEGED_EXECUTE_NEVER) != 0) || tablePrivilegedExecuteNever;
-        entry.dirtyBitModifier = (descriptor & DESCRIPTOR_DIRTY_MODIFIER) != 0;
+        entry.dirtyBitModifier = ((descriptor & DESCRIPTOR_DIRTY_MODIFIER) != 0) && !tableReadOnly;
         entry.global = (descriptor & DESCRIPTOR_NOT_GLOBAL) == 0;
         entry.device = (memoryAttributes & 0xF0) == 0;
         entry.guard.leaf = HostDescriptor(descriptorAddress);
@@ -838,14 +839,14 @@ Types::Status Mmu::Initialise()
 
 void Mmu::SetValidatedCaching(bool enabled)
 {
-    validatedCaching = enabled;
+    validatedCaching.store(enabled, std::memory_order_release);
 
     Mmu::InvalidateAll();
 }
 
 bool Mmu::ValidatedCaching()
 {
-    return validatedCaching;
+    return validatedCaching.load(std::memory_order_acquire);
 }
 
 void Mmu::SetThreadDeviceLock(std::mutex* deviceLock)
@@ -913,7 +914,7 @@ void Mmu::Shutdown()
         lastFaults[index] = emptyFault;
     }
 
-    validatedCaching = false;
+    validatedCaching.store(false, std::memory_order_release);
     Mmu::InvalidateAll();
 }
 
@@ -1406,9 +1407,10 @@ void Mmu::InvalidateRange(Types::GuestVirt start, Types::U64 length)
     if (length == 0) return;
 
     Types::GuestVirt stripped = Mmu::StripTag(start);
-    Types::U64 firstPage = stripped >> Types::PAGE_SHIFT;
-    Types::U64 lastPage = (stripped + length - 1) >> Types::PAGE_SHIFT;
-    if (lastPage < firstPage) lastPage = ~Types::U64(0) >> Types::PAGE_SHIFT;
+    const Types::U64 firstPage = stripped >> Types::PAGE_SHIFT;
+    const Types::U64 endOffset = length - 1;
+    const Types::U64 lastAddress = stripped > ~Types::U64(0) - endOffset ? ~Types::U64(0) : stripped + endOffset;
+    const Types::U64 lastPage = lastAddress >> Types::PAGE_SHIFT;
 
     Types::U64 pageCount = lastPage - firstPage + 1;
 

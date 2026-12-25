@@ -750,6 +750,7 @@ static ItsMapping* FindItsMapping(Types::U32 deviceId, Types::U32 eventId, bool 
 
 static void RefreshLpiConfig(Types::U32 coreIndex, Types::U32 interruptId)
 {
+    if (coreIndex >= coreCount) return;
     if (!IsLpiId(interruptId)) return;
 
     const Types::U32 index = interruptId - Gic::LPI_BASE;
@@ -766,17 +767,19 @@ static void RefreshLpiConfig(Types::U32 coreIndex, Types::U32 interruptId)
 
 static void RefreshLpiConfigAll(Types::U32 coreIndex)
 {
+    if (coreIndex >= coreCount) return;
+
     const Types::U64 propBase = cores[coreIndex].propBaser & 0x0000FFFFFFFFF000ull;
     if (propBase == 0) return;
 
-    const Types::U32 count = (Types::U32(1) << ((cores[coreIndex].propBaser & 0x1F) + 1));
-    const Types::U32 limit = count > Gic::LPI_BASE ? (count - Gic::LPI_BASE) : 0;
+    const Types::U64 count = Types::U64(1) << ((cores[coreIndex].propBaser & 0x1F) + 1);
+    const Types::U64 limit = count > Gic::LPI_BASE ? (count - Gic::LPI_BASE) : 0;
 
-    for (Types::U32 index = 0; index < limit && index < Gic::LPI_COUNT; ++index)
+    for (Types::U64 index = 0; index < limit && index < Gic::LPI_COUNT; ++index)
     {
         if (lpiTarget[index] != coreIndex) continue;
 
-        RefreshLpiConfig(coreIndex, Gic::LPI_BASE + index);
+        RefreshLpiConfig(coreIndex, Gic::LPI_BASE + static_cast<Types::U32>(index));
     }
 }
 
@@ -806,7 +809,7 @@ static void TranslateLpiLocked(Types::U32 deviceId, Types::U32 eventId)
     if (mapping->collectionId >= Gic::ITS_COLLECTION_SLOTS) return;
 
     const ItsCollection& collection = itsCollections[mapping->collectionId];
-    if (!collection.valid) return;
+    if (!collection.valid || collection.targetCore >= coreCount) return;
 
     MarkLpiPendingLocked(mapping->interruptId, collection.targetCore);
     RecomputeCore(collection.targetCore);
@@ -897,7 +900,7 @@ static void ExecuteItsCommand(const Types::U64* command)
         const Types::U32 eventId = Types::U32(command[1] & 0xFFFFFFFFull);
         const Types::U32 collectionId = Types::U32(command[2] & 0xFFFF);
         ItsMapping* mapping = FindItsMapping(deviceId, eventId, false);
-        if (!mapping) return;
+        if (!mapping || !IsLpiId(mapping->interruptId)) return;
         if (collectionId >= Gic::ITS_COLLECTION_SLOTS) return;
 
         mapping->collectionId = collectionId;
@@ -910,7 +913,7 @@ static void ExecuteItsCommand(const Types::U64* command)
     {
         const Types::U32 eventId = Types::U32(command[1] & 0xFFFFFFFFull);
         ItsMapping* mapping = FindItsMapping(deviceId, eventId, false);
-        if (!mapping) return;
+        if (!mapping || !IsLpiId(mapping->interruptId)) return;
 
         const Types::U32 index = mapping->interruptId - Gic::LPI_BASE;
         if (lpiPending[index] && lpiPendingCount != 0) --lpiPendingCount;
@@ -930,7 +933,7 @@ static void ExecuteItsCommand(const Types::U64* command)
     {
         const Types::U32 eventId = Types::U32(command[1] & 0xFFFFFFFFull);
         const ItsMapping* mapping = FindItsMapping(deviceId, eventId, false);
-        if (!mapping) return;
+        if (!mapping || !IsLpiId(mapping->interruptId)) return;
 
         const Types::U32 index = mapping->interruptId - Gic::LPI_BASE;
         if (lpiPending[index] && lpiPendingCount != 0) --lpiPendingCount;
@@ -944,9 +947,12 @@ static void ExecuteItsCommand(const Types::U64* command)
     {
         const Types::U32 eventId = Types::U32(command[1] & 0xFFFFFFFFull);
         const ItsMapping* mapping = FindItsMapping(deviceId, eventId, false);
-        if (!mapping) return;
+        if (!mapping || !IsLpiId(mapping->interruptId)) return;
 
-        RefreshLpiConfig(lpiTarget[mapping->interruptId - Gic::LPI_BASE], mapping->interruptId);
+        const Types::U32 target = lpiTarget[mapping->interruptId - Gic::LPI_BASE];
+        if (target >= coreCount) return;
+
+        RefreshLpiConfig(target, mapping->interruptId);
         RecomputeAll();
 
         return;
@@ -957,6 +963,7 @@ static void ExecuteItsCommand(const Types::U64* command)
         const Types::U32 collectionId = Types::U32(command[2] & 0xFFFF);
         if (collectionId >= Gic::ITS_COLLECTION_SLOTS) return;
         if (!itsCollections[collectionId].valid) return;
+        if (itsCollections[collectionId].targetCore >= coreCount) return;
 
         RefreshLpiConfigAll(itsCollections[collectionId].targetCore);
         RecomputeAll();
@@ -978,9 +985,13 @@ static void DrainItsQueue()
     const Types::U64 size = ((itsCbaser & 0xFF) + 1) * 4096;
     if (size == 0) return;
 
+    const Types::U64 writer = itsCwriter & ~Types::U64(0x1F);
+    if (writer >= size) return;
+    if (itsCreadr >= size || (itsCreadr & 0x1F) != 0) itsCreadr = 0;
+
     Types::U32 guard = 0;
 
-    while (itsCreadr != (itsCwriter & ~Types::U64(0x1F)) && guard < 4096)
+    while (itsCreadr != writer && guard < 4096)
     {
         Types::U64 command[4] = { 0, 0, 0, 0 };
         const Types::Status status = Memory::ReadBlock(base + itsCreadr, command, sizeof(command));
@@ -1628,7 +1639,7 @@ Types::Status Gic::Initialise(const Gic::Config& config)
     if (config.coreCount == 0) return Types::Status::InvalidArgument;
     if (config.coreCount > Gic::MAX_CORES) return Types::Status::InvalidArgument;
 
-    std::lock_guard<std::mutex> guard(gicLock);
+    std::unique_lock<std::mutex> guard(gicLock);
 
     activeConfig = config;
     coreCount = config.coreCount;
@@ -1668,8 +1679,6 @@ Types::Status Gic::Initialise(const Gic::Config& config)
     RegisterSysRegHandlers();
     RegisterIdRegisterHandler();
 
-    initialised = true;
-
     if (config.registerMmio)
     {
         Mmio::Region distributor;
@@ -1708,6 +1717,9 @@ Types::Status Gic::Initialise(const Gic::Config& config)
             if (!Types::IsOk(status)) return status;
         }
     }
+
+    initialised = true;
+    guard.unlock();
 
     if (config.installIrqSink)
     {
@@ -1962,7 +1974,13 @@ static Types::U64 ReadHypervisorSysReg(Types::U32 coreIndex, const SysReg::Encod
 
     const CoreState& state = cores[coreIndex];
 
-    if (encoding.op1 == 6) return state.sreEl3 | ICC_SRE_SRE;
+    if (encoding.op1 == 6)
+    {
+        if (encoding.crm == 12 && encoding.op2 == 4) return state.iccCtlrEl3 | (4u << 8) | (1u << 11);
+        if (encoding.crm == 12 && encoding.op2 == 5) return state.sreEl3 | ICC_SRE_SRE;
+        status = Types::Status::Unsupported;
+        return 0;
+    }
     if (encoding.crm == 9 && encoding.op2 == 5) return state.sreEl2 | ICC_SRE_SRE;
     if (encoding.crm == 8) return state.ichAp0r[0];
     if (encoding.crm == 9) return state.ichAp1r[0];
@@ -1999,7 +2017,18 @@ static void WriteHypervisorSysReg(Types::U32 coreIndex, const SysReg::Encoding& 
 
     if (encoding.op1 == 6)
     {
-        state.sreEl3 = (Types::U32(value) & ICC_SRE_EL2_MASK) | ICC_SRE_SRE;
+        if (encoding.crm == 12 && encoding.op2 == 4)
+        {
+            state.iccCtlrEl3 = Types::U32(value) & ICC_CTLR_EL3_WRITABLE;
+            RecomputeCore(coreIndex);
+            return;
+        }
+        if (encoding.crm == 12 && encoding.op2 == 5)
+        {
+            state.sreEl3 = (Types::U32(value) & ICC_SRE_EL2_MASK) | ICC_SRE_SRE;
+            return;
+        }
+        status = Types::Status::Unsupported;
         return;
     }
 
@@ -2088,7 +2117,6 @@ Types::U64 Gic::ReadSystemRegister(CpuState::Core& core, Types::U32 packedEncodi
     if (encoding.crn == 4) return MaskPriority(state.pmr);
     if (encoding.crm == 12 && encoding.op2 == 3) return state.bpr1;
     if (encoding.crm == 8 && encoding.op2 == 3) return state.bpr0;
-    if (encoding.crm == 12 && encoding.op2 == 4 && encoding.op1 == 6) return state.iccCtlrEl3 | (4u << 8) | (1u << 11);
     if (encoding.crm == 12 && encoding.op2 == 4) return state.iccCtlr | (4u << 8) | (1u << 11);
     if (encoding.crm == 12 && encoding.op2 == 5) return state.sre | ICC_SRE_SRE;
     if (encoding.crm == 12 && encoding.op2 == 6) return state.grpEnable0 ? 1u : 0u;
@@ -2187,13 +2215,6 @@ void Gic::WriteSystemRegister(CpuState::Core& core, Types::U32 packedEncoding, T
     if (encoding.crm == 8 && encoding.op2 == 3)
     {
         state.bpr0 = Types::U32(value & 0x7);
-        RecomputeCore(coreIndex);
-        return;
-    }
-
-    if (encoding.crm == 12 && encoding.op2 == 4 && encoding.op1 == 6)
-    {
-        state.iccCtlrEl3 = Types::U32(value) & ICC_CTLR_EL3_WRITABLE;
         RecomputeCore(coreIndex);
         return;
     }
@@ -2331,8 +2352,9 @@ Types::U64 Gic::ReadRedistributor(Types::U64 offset, Types::AccessSize size, Typ
 {
     status = Types::Status::Ok;
 
-    const Types::U32 coreIndex = Types::U32(offset / Gic::GICR_STRIDE);
-    if (coreIndex >= Gic::MAX_CORES) return 0;
+    const Types::U64 coreIndex64 = offset / Gic::GICR_STRIDE;
+    if (coreIndex64 >= Gic::MAX_CORES) return 0;
+    const Types::U32 coreIndex = static_cast<Types::U32>(coreIndex64);
 
     const Types::U64 local = offset % Gic::GICR_STRIDE;
 
@@ -2397,8 +2419,9 @@ void Gic::WriteRedistributor(Types::U64 offset, Types::U64 value, Types::AccessS
 {
     status = Types::Status::Ok;
 
-    const Types::U32 coreIndex = Types::U32(offset / Gic::GICR_STRIDE);
-    if (coreIndex >= Gic::MAX_CORES) return;
+    const Types::U64 coreIndex64 = offset / Gic::GICR_STRIDE;
+    if (coreIndex64 >= Gic::MAX_CORES) return;
+    const Types::U32 coreIndex = static_cast<Types::U32>(coreIndex64);
 
     const Types::U64 local = offset % Gic::GICR_STRIDE;
 
@@ -2804,12 +2827,36 @@ bool Gic::RestoreState(const Gic::SavedState& state)
         if (!initialised) return false;
         if (state.coreCount != coreCount) return false;
 
+        for (Types::U32 index = 0; index < Gic::MAX_CORES; ++index)
+        {
+            if (state.cores[index].activeDepth > Gic::MAX_ACTIVE_DEPTH) return false;
+        }
+
+        for (Types::U32 index = 0; index < Gic::LPI_COUNT; ++index)
+        {
+            if (state.lpiTarget[index] >= Gic::MAX_CORES) return false;
+            if ((state.lpiEnabled[index] != 0 || state.lpiPending[index] != 0) && state.lpiTarget[index] >= coreCount) return false;
+        }
+
+        for (Types::U32 index = 0; index < Gic::ITS_COLLECTION_SLOTS; ++index)
+        {
+            if (state.itsCollections[index].valid != 0 && state.itsCollections[index].targetCore >= coreCount) return false;
+        }
+
+        for (Types::U32 index = 0; index < Gic::ITS_MAPPING_SLOTS; ++index)
+        {
+            if (state.itsMappings[index].valid != 0)
+            {
+                if (!IsLpiId(state.itsMappings[index].interruptId)) return false;
+                if (state.itsMappings[index].collectionId >= Gic::ITS_COLLECTION_SLOTS) return false;
+            }
+        }
+
         gicdCtlr = state.gicdCtlr;
         itsCtlr = state.itsCtlr;
         itsCbaser = state.itsCbaser;
         itsCwriter = state.itsCwriter;
         itsCreadr = state.itsCreadr;
-        lpiPendingCount = state.lpiPendingCount;
 
         for (Types::U32 index = 0; index < Gic::ITS_BASER_COUNT; ++index) itsBaser[index] = state.itsBaser[index];
 
@@ -2859,7 +2906,7 @@ bool Gic::RestoreState(const Gic::SavedState& state)
                 core.activeGroup[slot] = saved.activeGroup[slot];
             }
 
-            core.activeDepth = saved.activeDepth > Gic::MAX_ACTIVE_DEPTH ? Gic::MAX_ACTIVE_DEPTH : saved.activeDepth;
+            core.activeDepth = saved.activeDepth;
             core.rdCtlr = saved.rdCtlr;
             core.waker = saved.waker;
             core.grpEnable0 = saved.grpEnable0 != 0;
@@ -2881,13 +2928,16 @@ bool Gic::RestoreState(const Gic::SavedState& state)
             }
         }
 
+        Types::U32 pendingCount = 0;
         for (Types::U32 index = 0; index < Gic::LPI_COUNT; ++index)
         {
             lpiEnabled[index] = state.lpiEnabled[index] != 0;
             lpiPending[index] = state.lpiPending[index] != 0;
             lpiPriority[index] = state.lpiPriority[index];
             lpiTarget[index] = state.lpiTarget[index];
+            if (lpiPending[index]) ++pendingCount;
         }
+        lpiPendingCount = pendingCount;
 
         for (Types::U32 index = 0; index < Gic::ITS_DEVICE_SLOTS; ++index)
         {
