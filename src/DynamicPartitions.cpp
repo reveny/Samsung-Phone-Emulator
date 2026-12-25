@@ -22,7 +22,9 @@ bool DynamicPartitions::Find(DynamicPartitions::Reader read, Types::U64 superOff
     std::memset(&partition, 0, sizeof(partition));
 
     if (read == nullptr || name == nullptr || std::strlen(name) >= DynamicPartitions::NAME_BYTES) return false;
-    if (superLength < DynamicPartitions::RESERVED_BYTES + 2ull * DynamicPartitions::GEOMETRY_BYTES) return false;
+    if (superLength < DynamicPartitions::RESERVED_BYTES + 2ull * DynamicPartitions::GEOMETRY_BYTES ||
+        superOffset > ~Types::U64(0) - superLength)
+        return false;
     if (!read(superOffset + DynamicPartitions::RESERVED_BYTES, geometry, sizeof(geometry))) return false;
     if (Le32(geometry) != DynamicPartitions::GEOMETRY_MAGIC) return false;
 
@@ -75,11 +77,17 @@ bool DynamicPartitions::Find(DynamicPartitions::Reader read, Types::U64 superOff
         {
             const Types::U8* extent = tables + extentsOffset + static_cast<Types::U64>(firstExtent + slot) * extentEntryBytes;
             const Types::U64 sectors = Le64(extent);
-            const Types::U64 start = Le64(extent + 12) * DynamicPartitions::SECTOR_BYTES;
-            const Types::U64 length = sectors * DynamicPartitions::SECTOR_BYTES;
+            const Types::U64 startSector = Le64(extent + 12);
 
             if (Le32(extent + 8) != DynamicPartitions::TARGET_LINEAR || Le32(extent + 20) != 0) return false;
-            if (start + length > superLength) return false;
+            if (sectors == 0 || sectors > superLength / DynamicPartitions::SECTOR_BYTES ||
+                startSector > superLength / DynamicPartitions::SECTOR_BYTES)
+                return false;
+
+            const Types::U64 start = startSector * DynamicPartitions::SECTOR_BYTES;
+            const Types::U64 length = sectors * DynamicPartitions::SECTOR_BYTES;
+
+            if (start > superLength || length > superLength - start || length > ~Types::U64(0) - partition.length) return false;
 
             partition.offsets[slot] = superOffset + start;
             partition.lengths[slot] = length;
@@ -100,7 +108,9 @@ bool DynamicPartitions::Read(DynamicPartitions::Reader read, const DynamicPartit
     Types::U8* output = static_cast<Types::U8*>(destination);
     Types::U64 extentStart = 0;
 
-    if (read == nullptr || offset + length > partition.length || offset + length < offset) return false;
+    if (read == nullptr || (length != 0 && destination == nullptr) || partition.count > DynamicPartitions::MAX_EXTENTS ||
+        offset > partition.length || length > partition.length - offset)
+        return false;
 
     for (Types::U32 index = 0; index < partition.count && length != 0; ++index)
     {

@@ -7,6 +7,7 @@
 #include "UfsLayout.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +20,7 @@
 static std::mutex gLock;
 static Keybox::Data gKeybox;
 static bool gKeyboxLoaded = false;
-static bool gProvisioning = true;
+static std::atomic<bool> gProvisioning{true};
 static bool gActive = false;
 static bool gReadOnly = false;
 static int gFd = -1;
@@ -52,6 +53,7 @@ static bool WriteAll(Types::U64 offset, const void* source, Types::U64 length)
     {
         const ssize_t put = pwrite(gFd, cursor + done, static_cast<std::size_t>(length - done), static_cast<off_t>(offset + done));
 
+        if (put < 0 && errno == EINTR) continue;
         if (put <= 0)
         {
             LOG_ERROR(Log::Category::Device, "efs overlay: write of %llu bytes at %llu in %s failed (%s)",
@@ -75,6 +77,7 @@ static bool ReadAll(Types::U64 offset, void* destination, Types::U64 length)
     {
         const ssize_t got = pread(gFd, cursor + done, static_cast<std::size_t>(length - done), static_cast<off_t>(offset + done));
 
+        if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return false;
 
         done += static_cast<Types::U64>(got);
@@ -117,7 +120,7 @@ static bool Store(Types::U64 offset, const Types::U8* source, Types::U64 length)
     const Types::U64 start = gHeader.partitionOffset;
     const Types::U64 end = start + gHeader.partitionLength;
 
-    if (offset < start || offset + length > end) return false;
+    if (offset < start || offset > end || length > end - offset) return false;
 
     Types::U64 done = 0;
 
@@ -235,11 +238,13 @@ bool EfsOverlay::SetKeybox(const char* path)
 
 void EfsOverlay::SetProvisioning(bool enabled)
 {
-    gProvisioning = enabled;
+    gProvisioning.store(enabled, std::memory_order_release);
 }
 
 const Keybox::Data& EfsOverlay::CurrentKeybox()
 {
+    std::lock_guard<std::mutex> guard(gLock);
+
     if (!gKeyboxLoaded)
     {
         Keybox::BuiltIn(gKeybox);
@@ -254,8 +259,12 @@ bool EfsOverlay::Attach(const char* diskPath, bool readOnly, Types::U64 partitio
 {
     EfsOverlay::Detach();
 
-    if (partitionLength == 0 || partitionLength % EfsOverlay::BLOCK_BYTES != 0 || partitionOffset % EfsOverlay::BLOCK_BYTES != 0)
+    if (partitionLength == 0 || partitionLength % EfsOverlay::BLOCK_BYTES != 0 || partitionOffset % EfsOverlay::BLOCK_BYTES != 0 ||
+        partitionOffset > ~Types::U64(0) - partitionLength)
         return false;
+
+    Types::U64 present = 0;
+    char pathCopy[EfsOverlay::MAX_PATH_BYTES] = {};
 
     {
         std::lock_guard<std::mutex> guard(gLock);
@@ -285,17 +294,17 @@ bool EfsOverlay::Attach(const char* diskPath, bool readOnly, Types::U64 partitio
         if (diskPath == nullptr) gPath[0] = 0;
 
         gActive = true;
+
+        for (Types::U8 bit : gPresent) present += bit;
+
+        std::memcpy(pathCopy, gPath, sizeof(pathCopy));
     }
-
-    Types::U64 present = 0;
-
-    for (Types::U8 bit : gPresent) present += bit;
 
     LOG_INFO(Log::Category::Device, "efs overlay: efs at %llu (%llu bytes) is served from %s, %llu blocks already written%s",
              static_cast<unsigned long long>(partitionOffset), static_cast<unsigned long long>(partitionLength),
-             gPath[0] ? gPath : "memory", static_cast<unsigned long long>(present), readOnly ? " (read only)" : "");
+             pathCopy[0] ? pathCopy : "memory", static_cast<unsigned long long>(present), readOnly ? " (read only)" : "");
 
-    if (gProvisioning) EfsOverlay::Provision();
+    if (gProvisioning.load(std::memory_order_acquire)) EfsOverlay::Provision();
 
     return true;
 }
@@ -318,6 +327,8 @@ void EfsOverlay::Detach()
 
 bool EfsOverlay::Active()
 {
+    std::lock_guard<std::mutex> guard(gLock);
+
     return gActive;
 }
 
@@ -328,11 +339,15 @@ const char* EfsOverlay::Path()
 
 Types::U64 EfsOverlay::Offset()
 {
+    std::lock_guard<std::mutex> guard(gLock);
+
     return gActive ? gHeader.partitionOffset : 0;
 }
 
 Types::U64 EfsOverlay::Length()
 {
+    std::lock_guard<std::mutex> guard(gLock);
+
     return gActive ? gHeader.partitionLength : 0;
 }
 
@@ -348,13 +363,17 @@ Types::U64 EfsOverlay::OverlayBlocks()
 
 void EfsOverlay::Patch(Types::U64 offset, void* destination, Types::U64 length)
 {
-    if (!gActive) return;
+    if (length == 0 || destination == nullptr) return;
 
     std::lock_guard<std::mutex> guard(gLock);
+
+    if (!gActive) return;
+
     const Types::U64 start = gHeader.partitionOffset;
     const Types::U64 end = start + gHeader.partitionLength;
     const Types::U64 low = offset > start ? offset : start;
-    const Types::U64 high = offset + length < end ? offset + length : end;
+    const Types::U64 reqEnd = length > ~Types::U64(0) - offset ? ~Types::U64(0) : offset + length;
+    const Types::U64 high = reqEnd < end ? reqEnd : end;
     Types::U8* output = static_cast<Types::U8*>(destination);
 
     for (Types::U64 position = low; position < high;)
@@ -459,11 +478,17 @@ bool EfsOverlay::CollectDeviceIds(DeviceIds::Values& values)
 {
     Types::U64 superOffset = 0;
     Types::U64 superLength = 0;
+    EfsOverlay::BaseRead baseRead = nullptr;
+
+    {
+        std::lock_guard<std::mutex> guard(gLock);
+        baseRead = gBaseRead;
+    }
 
     values = DeviceIds::CommandLineValues();
 
-    if (gBaseRead != nullptr && UfsLayout::FindRange(DeviceIds::SUPER_PARTITION, superOffset, superLength) &&
-        !DeviceIds::ReadVendorProperties(gBaseRead, superOffset, superLength, values))
+    if (baseRead != nullptr && UfsLayout::FindRange(DeviceIds::SUPER_PARTITION, superOffset, superLength) &&
+        !DeviceIds::ReadVendorProperties(baseRead, superOffset, superLength, values))
     {
         LOG_WARN(Log::Category::Device, "efs overlay: the vendor build.prop in super could not be read, its device ids are not provisioned");
     }
@@ -473,7 +498,7 @@ bool EfsOverlay::CollectDeviceIds(DeviceIds::Values& values)
 
 bool EfsOverlay::Provision()
 {
-    if (!gActive) return false;
+    if (!EfsOverlay::Active()) return false;
 
     const Keybox::Data& keybox = EfsOverlay::CurrentKeybox();
     DeviceIds::Values ids = {};
@@ -483,8 +508,10 @@ bool EfsOverlay::Provision()
     DeviceIds::Digest(ids, idsDigest);
 
     std::lock_guard<std::mutex> guard(gLock);
+    if (!gActive) return false;
     const Ext4::Device device = MakeDevice();
-    const Types::U32 timestamp = static_cast<Types::U32>(std::time(nullptr));
+    const std::time_t now = std::time(nullptr);
+    const Types::U32 timestamp = now > 0 ? static_cast<Types::U32>(now) : 0u;
 
     if (!Ext4::Probe(device))
     {

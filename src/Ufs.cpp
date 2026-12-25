@@ -395,6 +395,7 @@ static bool ImageRead(Types::U64 offset, void* destination, Types::U64 length)
     {
         const ssize_t got = pread(backingFd, cursor + done, static_cast<std::size_t>(length - done),
                                   static_cast<off_t>(offset + done));
+        if (got < 0 && errno == EINTR) continue;
         if (got < 0) return false;
         if (got == 0)
         {
@@ -423,10 +424,11 @@ static bool OverlaySplit(Types::U64 offset, Types::U64 length, Types::U64& start
 
     const Types::U64 low = EfsOverlay::Offset();
     const Types::U64 high = low + EfsOverlay::Length();
+    const Types::U64 reqEnd = length > ~Types::U64(0) - offset ? ~Types::U64(0) : offset + length;
 
     start = offset > low ? offset : low;
 
-    const Types::U64 end = offset + length < high ? offset + length : high;
+    const Types::U64 end = reqEnd < high ? reqEnd : high;
 
     if (end <= start) return false;
 
@@ -444,6 +446,7 @@ static bool HostWrite(Types::U64 offset, const void* source, Types::U64 length)
     {
         const ssize_t put = pwrite(backingFd, cursor + done, static_cast<std::size_t>(length - done),
                                    static_cast<off_t>(offset + done));
+        if (put < 0 && errno == EINTR) continue;
         if (put <= 0)
         {
             LOG_ERROR(Log::Category::Device, "ufs: host write of %llu bytes at %llu failed (%s)",
@@ -721,7 +724,9 @@ static bool Unmap(Types::GuestPhys ucdAddress, const Types::U8* utrd, const Type
         Types::U64 count = 0;
         for (Types::U32 byte = 0; byte < 8; ++byte) start = (start << 8) | descriptor[byte];
         for (Types::U32 byte = 8; byte < 12; ++byte) count = (count << 8) | descriptor[byte];
-        if (start > unit.blockCount || count > unit.blockCount - start || count > 2048 - total) return false;
+        if (unit.blockSize == 0 || start > unit.blockCount || count > unit.blockCount - start ||
+            start > ~Types::U64(0) / unit.blockSize || count > ~Types::U64(0) / unit.blockSize || count > 2048 - total)
+            return false;
         total += count;
         starts[index] = start;
         counts[index] = count;
@@ -917,7 +922,8 @@ static void HandleScsiCommand(UfsTransfer& transfer, Types::GuestPhys ucdAddress
                     break;
                 }
 
-                if (lba + transferBlocks > unit.blockCount)
+                if (unit.blockSize == 0 || lba > unit.blockCount || transferBlocks > unit.blockCount - lba ||
+                    lba > ~Types::U64(0) / unit.blockSize || transferBlocks > ~Types::U64(0) / unit.blockSize)
                 {
                     LOG_WARN(Log::Category::Device, "ufs: %s out of range lba=%llu len=%llu blocks=%llu",
                              isWrite ? "write" : "read", static_cast<unsigned long long>(lba),
@@ -1212,9 +1218,11 @@ static void HandleQuery(Types::U8* utrd, Types::GuestPhys ucdAddress, const Type
         case Ufs::QUERY_READ_DESC:
         {
             const Types::U32 length = BuildDescriptor(idn, index, &response[32]);
-            const Types::U32 reported = (requested > 0 && requested < length) ? requested : length;
+            const Types::U32 maxPayload = static_cast<Types::U32>(sizeof(response) - 32);
+            const Types::U32 bounded = length <= maxPayload ? length : maxPayload;
+            const Types::U32 reported = (requested > 0 && requested < bounded) ? requested : bounded;
 
-            responseLength = 32 + length;
+            responseLength = 32 + reported;
             StoreBe16(&response[18], reported);
             StoreBe16(&response[10], reported);
             break;
@@ -1922,9 +1930,8 @@ void Ufs::Reset()
     AcquireGuard();
     ClearStateLocked();
     RefreshLunsLocked();
-    ReleaseGuard();
-
     UpdateIrq();
+    ReleaseGuard();
 }
 
 Types::Status Ufs::AttachBacking(const char* path, bool readOnly)
@@ -2208,8 +2215,8 @@ void Ufs::StopWorker()
 {
     if (!gWorkerRunning.load(std::memory_order_acquire)) return;
 
-    Ufs::Drain();
     gWorkerRunning.store(false, std::memory_order_release);
+    Ufs::Drain();
     {
         std::lock_guard<std::mutex> lock(gQueueMutex);
         gWorkerStop = true;
@@ -2306,6 +2313,25 @@ bool Ufs::RestoreState(const Ufs::SavedState& saved)
     Ufs::Drain();
     AcquireGuard();
 
+    bool geometry = true;
+
+    for (Types::U32 lun = 0; lun < Ufs::MAX_LUNS; ++lun)
+    {
+        if (state.lus[lun].sizeBytes != saved.lus[lun].sizeBytes) geometry = false;
+        if (state.lus[lun].blockCount != saved.lus[lun].blockCount) geometry = false;
+        if (state.lus[lun].blockSize != saved.lus[lun].blockSize) geometry = false;
+        if (state.lus[lun].present != (saved.lus[lun].present != 0)) geometry = false;
+    }
+
+    const bool pending = (saved.is & saved.ie) != 0;
+    const bool agreed = interruptLine == Irq::INVALID_LINE || Irq::CurrentLevel(interruptLine) == pending;
+
+    if (!geometry || !agreed)
+    {
+        ReleaseGuard();
+        return false;
+    }
+
     state.inflight = 0;
 
     state.hceReadyNanos = saved.hceReadyNanos;
@@ -2339,20 +2365,7 @@ bool Ufs::RestoreState(const Ufs::SavedState& saved)
 
     for (Types::U32 slot = 0; slot < Ufs::KEYSLOT_COUNT; ++slot) state.iceCryptoCfg[slot] = saved.iceCryptoCfg[slot];
 
-    bool geometry = true;
-
-    for (Types::U32 lun = 0; lun < Ufs::MAX_LUNS; ++lun)
-    {
-        if (state.lus[lun].sizeBytes != saved.lus[lun].sizeBytes) geometry = false;
-        if (state.lus[lun].blockCount != saved.lus[lun].blockCount) geometry = false;
-        if (state.lus[lun].blockSize != saved.lus[lun].blockSize) geometry = false;
-        if (state.lus[lun].present != (saved.lus[lun].present != 0)) geometry = false;
-    }
-
-    const bool pending = (state.is & state.ie) != 0;
-    const bool agreed = interruptLine == Irq::INVALID_LINE || Irq::CurrentLevel(interruptLine) == pending;
-
     ReleaseGuard();
 
-    return geometry && agreed;
+    return true;
 }

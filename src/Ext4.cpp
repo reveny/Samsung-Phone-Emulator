@@ -10,6 +10,7 @@ struct Filesystem
     Types::U8 descriptors[Ext4::BLOCK_BYTES];
     Types::U32 blocksCount;
     Types::U32 inodesCount;
+    Types::U32 inodesPerGroup;
     Types::U32 inodeSize;
     Types::U32 firstInode;
     Types::U32 blockBitmap;
@@ -59,6 +60,7 @@ static Types::U8* Super(Filesystem& fs)
 
 static bool Load(const Ext4::Device& device, Filesystem& fs)
 {
+    if (device.read == nullptr) return false;
     if (!device.read(device.context, 0, fs.superblock)) return false;
 
     const Types::U8* sb = Super(fs);
@@ -67,9 +69,14 @@ static bool Load(const Ext4::Device& device, Filesystem& fs)
 
     fs.inodesCount = Load32(sb + 0);
     fs.blocksCount = Load32(sb + 4);
+    fs.inodesPerGroup = Load32(sb + 40);
     fs.inodeSize = Load16(sb + 88);
     fs.firstInode = Load32(sb + 84);
 
+    if (fs.inodesCount == 0 || fs.blocksCount == 0 || fs.inodesPerGroup == 0 ||
+        fs.inodeSize < Ext4::GOOD_OLD_INODE_BYTES || fs.inodeSize > Ext4::BLOCK_BYTES ||
+        (Ext4::BLOCK_BYTES % fs.inodeSize) != 0 || fs.firstInode == 0 || fs.firstInode > fs.inodesCount)
+        return false;
     if (Load32(sb + 24) != 2) return false;
     if (!device.read(device.context, 1, fs.descriptors)) return false;
 
@@ -82,7 +89,7 @@ static bool Load(const Ext4::Device& device, Filesystem& fs)
 
 static bool Save(const Ext4::Device& device, Filesystem& fs)
 {
-    return device.write(device.context, 0, fs.superblock) && device.write(device.context, 1, fs.descriptors);
+    return device.write != nullptr && device.write(device.context, 0, fs.superblock) && device.write(device.context, 1, fs.descriptors);
 }
 
 static void AdjustFree(Filesystem& fs, Types::I32 blocks, Types::I32 inodes, Types::I32 directories)
@@ -98,14 +105,14 @@ static void AdjustFree(Filesystem& fs, Types::I32 blocks, Types::I32 inodes, Typ
 
 static bool InodeLocation(const Filesystem& fs, Types::U32 number, Types::U64& block, Types::U32& offset)
 {
-    if (number == 0 || number > fs.inodesCount) return false;
+    if (number == 0 || number > fs.inodesCount || number > fs.inodesPerGroup) return false;
 
     const Types::U64 byteOffset = static_cast<Types::U64>(number - 1) * fs.inodeSize;
 
     block = fs.inodeTable + byteOffset / Ext4::BLOCK_BYTES;
     offset = static_cast<Types::U32>(byteOffset % Ext4::BLOCK_BYTES);
 
-    return true;
+    return offset <= Ext4::BLOCK_BYTES - fs.inodeSize;
 }
 
 static bool ReadRawInode(const Ext4::Device& device, const Filesystem& fs, Types::U32 number, Types::U8* raw)
@@ -116,7 +123,11 @@ static bool ReadRawInode(const Ext4::Device& device, const Filesystem& fs, Types
 
     if (!InodeLocation(fs, number, index, offset) || !device.read(device.context, index, block)) return false;
 
-    std::memcpy(raw, block + offset, Ext4::INODE_BYTES);
+    const Types::U32 copyBytes = fs.inodeSize < Ext4::INODE_BYTES ? fs.inodeSize : Ext4::INODE_BYTES;
+    if (offset > Ext4::BLOCK_BYTES - copyBytes) return false;
+
+    std::memset(raw, 0, Ext4::INODE_BYTES);
+    std::memcpy(raw, block + offset, copyBytes);
 
     return true;
 }
@@ -127,7 +138,10 @@ static bool WriteRawInode(const Ext4::Device& device, const Filesystem& fs, Type
     Types::U64 index = 0;
     Types::U32 offset = 0;
 
-    if (!InodeLocation(fs, number, index, offset) || !device.read(device.context, index, block)) return false;
+    if (device.write == nullptr || fs.inodeSize < Ext4::INODE_BYTES) return false;
+    if (!InodeLocation(fs, number, index, offset) || offset > Ext4::BLOCK_BYTES - Ext4::INODE_BYTES ||
+        !device.read(device.context, index, block))
+        return false;
 
     std::memcpy(block + offset, raw, Ext4::INODE_BYTES);
 
@@ -149,6 +163,9 @@ static bool AllocateInode(const Ext4::Device& device, Filesystem& fs, bool direc
 {
     Types::U8 bitmap[Ext4::BLOCK_BYTES];
 
+    if (device.write == nullptr || fs.firstInode == 0 || fs.inodesCount == 0 ||
+        fs.inodesCount > Ext4::BLOCK_BYTES * 8u || fs.firstInode > fs.inodesCount)
+        return false;
     if (!device.read(device.context, fs.inodeBitmap, bitmap)) return false;
 
     for (Types::U32 index = fs.firstInode - 1; index < fs.inodesCount; ++index)
@@ -173,6 +190,7 @@ static bool FreeInode(const Ext4::Device& device, Filesystem& fs, Types::U32 num
     Types::U8 bitmap[Ext4::BLOCK_BYTES];
     Types::U8 raw[Ext4::INODE_BYTES] = {};
 
+    if (device.write == nullptr || number == 0 || number > fs.inodesCount || fs.inodesCount > Ext4::BLOCK_BYTES * 8u) return false;
     if (!device.read(device.context, fs.inodeBitmap, bitmap)) return false;
 
     SetBit(bitmap, number - 1, false);
@@ -188,6 +206,9 @@ static bool AllocateBlocks(const Ext4::Device& device, Filesystem& fs, Types::U3
 {
     Types::U8 bitmap[Ext4::BLOCK_BYTES];
 
+    if (device.write == nullptr || count == 0 || fs.blocksCount == 0 ||
+        fs.blocksCount > Ext4::BLOCK_BYTES * 8u || count > fs.blocksCount)
+        return false;
     if (!device.read(device.context, fs.blockBitmap, bitmap)) return false;
 
     for (Types::U32 pass = 0; pass < 2; ++pass)
@@ -219,6 +240,9 @@ static bool FreeBlocks(const Ext4::Device& device, Filesystem& fs, Types::U32 st
 {
     Types::U8 bitmap[Ext4::BLOCK_BYTES];
 
+    if (device.write == nullptr || fs.blocksCount == 0 || fs.blocksCount > Ext4::BLOCK_BYTES * 8u ||
+        start >= fs.blocksCount || count > fs.blocksCount - start)
+        return false;
     if (!device.read(device.context, fs.blockBitmap, bitmap)) return false;
 
     for (Types::U32 index = 0; index < count; ++index) SetBit(bitmap, start + index, false);
@@ -306,15 +330,22 @@ static void StoreLabel(Types::U8* raw, const char* label)
 
 static void LoadLabel(const Types::U8* raw, char* label, Types::U32 capacity)
 {
-    const Types::U8* area = raw + Ext4::GOOD_OLD_INODE_BYTES + Load16(raw + 128);
+    if (label == nullptr || capacity == 0) return;
 
     label[0] = 0;
 
-    if (Load16(raw + 128) == 0 || Load32(area) != Ext4::XATTR_MAGIC) return;
+    const Types::U32 extra = Load16(raw + 128);
+
+    if (extra == 0 || extra > Ext4::INODE_BYTES - Ext4::GOOD_OLD_INODE_BYTES - 4u) return;
+
+    const Types::U8* area = raw + Ext4::GOOD_OLD_INODE_BYTES + extra;
+
+    if (Load32(area) != Ext4::XATTR_MAGIC) return;
 
     const Types::U8* entries = area + 4;
     const Types::U8* end = raw + Ext4::INODE_BYTES;
     const Types::U8* entry = entries;
+    const Types::U32 avail = static_cast<Types::U32>(end - entries);
 
     while (entry + 16 <= end && Load32(entry) != 0)
     {
@@ -323,7 +354,9 @@ static void LoadLabel(const Types::U8* raw, char* label, Types::U32 capacity)
         const Types::U32 valueLength = Load32(entry + 8);
 
         if (entry[1] == Ext4::XATTR_INDEX_SECURITY && nameLength == std::strlen(Ext4::XATTR_SELINUX) &&
-            std::memcmp(entry + 16, Ext4::XATTR_SELINUX, nameLength) == 0 && entries + valueOffset + valueLength <= end)
+            nameLength <= static_cast<Types::U32>(end - (entry + 16)) &&
+            std::memcmp(entry + 16, Ext4::XATTR_SELINUX, nameLength) == 0 &&
+            valueOffset <= avail && valueLength <= avail - valueOffset)
         {
             const Types::U32 copy = valueLength < capacity ? valueLength : capacity - 1u;
 
@@ -332,7 +365,9 @@ static void LoadLabel(const Types::U8* raw, char* label, Types::U32 capacity)
             return;
         }
 
-        entry += (16u + nameLength + 3u) & ~3u;
+        const Types::U32 step = (16u + nameLength + 3u) & ~3u;
+        if (step > static_cast<Types::U32>(end - entry)) break;
+        entry += step;
     }
 }
 
@@ -370,6 +405,8 @@ static Types::U32 EntryBytes(Types::U32 nameLength)
 static bool FindEntry(const Ext4::Device& device, const Filesystem& fs, Types::U32 directory, const char* name, Types::U32& inode,
                       Types::U8* fileType)
 {
+    if (name == nullptr) return false;
+
     Types::U8 raw[Ext4::INODE_BYTES];
     Extents extents;
     const Types::U32 nameLength = static_cast<Types::U32>(std::strlen(name));
@@ -393,7 +430,8 @@ static bool FindEntry(const Ext4::Device& device, const Filesystem& fs, Types::U
 
                 if (recordLength < 8 || offset + recordLength > Ext4::BLOCK_BYTES) break;
 
-                if (entryInode != 0 && block[offset + 6] == nameLength && std::memcmp(block + offset + 8, name, nameLength) == 0)
+                if (entryInode != 0 && block[offset + 6] == nameLength && nameLength <= recordLength - 8u &&
+                    std::memcmp(block + offset + 8, name, nameLength) == 0)
                 {
                     inode = entryInode;
                     if (fileType != nullptr) *fileType = block[offset + 7];
@@ -423,9 +461,15 @@ static bool WriteEntry(Types::U8* block, Types::U32 offset, Types::U32 inode, Ty
 
 static bool AddEntry(const Ext4::Device& device, Filesystem& fs, Types::U32 directory, const char* name, Types::U32 inode, Types::U8 type)
 {
+    if (name == nullptr || device.write == nullptr) return false;
+
+    const Types::U64 rawNameLength = std::strlen(name);
+
+    if (rawNameLength == 0 || rawNameLength > Ext4::MAX_NAME_BYTES) return false;
+
     Types::U8 raw[Ext4::INODE_BYTES];
     Extents extents;
-    const Types::U32 needed = EntryBytes(static_cast<Types::U32>(std::strlen(name)));
+    const Types::U32 needed = EntryBytes(static_cast<Types::U32>(rawNameLength));
 
     if (!ReadRawInode(device, fs, directory, raw) || !ParseExtents(raw, extents)) return false;
 
@@ -444,11 +488,12 @@ static bool AddEntry(const Ext4::Device& device, Filesystem& fs, Types::U32 dire
             {
                 const Types::U32 entryInode = Load32(block + offset);
                 const Types::U32 recordLength = Load16(block + offset + 4);
-                const Types::U32 used = entryInode == 0 ? 0 : EntryBytes(block[offset + 6]);
 
                 if (recordLength < 8 || offset + recordLength > Ext4::BLOCK_BYTES) break;
 
-                if (recordLength - used >= needed)
+                const Types::U32 used = entryInode == 0 ? 0 : EntryBytes(block[offset + 6]);
+
+                if (used <= recordLength && recordLength - used >= needed)
                 {
                     if (used != 0) Store16(block + offset + 4, used);
 
@@ -467,13 +512,17 @@ static bool AddEntry(const Ext4::Device& device, Filesystem& fs, Types::U32 dire
 
     if (!AllocateBlocks(device, fs, 1, last, fresh)) return false;
 
-    if (extents.count != 0 && fresh == last)
+    if (extents.count != 0 && fresh == last && extents.length[extents.count - 1] < 32768u)
     {
         extents.length[extents.count - 1] = extents.length[extents.count - 1] + 1u;
     }
     else
     {
-        if (extents.count >= Ext4::MAX_EXTENTS) return false;
+        if (extents.count >= Ext4::MAX_EXTENTS)
+        {
+            FreeBlocks(device, fs, fresh, 1);
+            return false;
+        }
 
         Types::U32 logical = 0;
 
@@ -489,7 +538,11 @@ static bool AddEntry(const Ext4::Device& device, Filesystem& fs, Types::U32 dire
 
     WriteEntry(block, 0, inode, Ext4::BLOCK_BYTES, name, type);
 
-    if (!device.write(device.context, fresh, block)) return false;
+    if (!device.write(device.context, fresh, block))
+    {
+        FreeBlocks(device, fs, fresh, 1);
+        return false;
+    }
 
     const Types::U64 size = static_cast<Types::U64>(Load32(raw + 4)) + Ext4::BLOCK_BYTES;
 
@@ -502,6 +555,8 @@ static bool AddEntry(const Ext4::Device& device, Filesystem& fs, Types::U32 dire
 
 static bool RemoveEntry(const Ext4::Device& device, const Filesystem& fs, Types::U32 directory, const char* name)
 {
+    if (name == nullptr || device.write == nullptr) return false;
+
     Types::U8 raw[Ext4::INODE_BYTES];
     Extents extents;
     const Types::U32 nameLength = static_cast<Types::U32>(std::strlen(name));
@@ -526,7 +581,8 @@ static bool RemoveEntry(const Ext4::Device& device, const Filesystem& fs, Types:
 
                 if (recordLength < 8 || offset + recordLength > Ext4::BLOCK_BYTES) break;
 
-                if (Load32(block + offset) != 0 && block[offset + 6] == nameLength && std::memcmp(block + offset + 8, name, nameLength) == 0)
+                if (Load32(block + offset) != 0 && block[offset + 6] == nameLength && nameLength <= recordLength - 8u &&
+                    std::memcmp(block + offset + 8, name, nameLength) == 0)
                 {
                     if (previous == Ext4::BLOCK_BYTES)
                     {
@@ -590,6 +646,7 @@ bool Ext4::Writable(const Ext4::Device& device)
 
     if ((incompat & ~Ext4::SUPPORTED_INCOMPAT) != 0) return false;
     if ((roCompat & ~Ext4::SUPPORTED_RO_COMPAT) != 0) return false;
+    if (fs.blocksCount > Ext4::BLOCK_BYTES * 8u || fs.inodesCount > Ext4::BLOCK_BYTES * 8u) return false;
     if (fs.blocksCount > blocksPerGroup || fs.inodesCount != inodesPerGroup) return false;
     if (fs.inodeSize != Ext4::INODE_BYTES || Load32(sb + 20) != 0) return false;
 
@@ -598,7 +655,7 @@ bool Ext4::Writable(const Ext4::Device& device)
 
 bool Ext4::Format(const Ext4::Device& device, const Ext4::Owner& root, Types::U32 timestamp, const Types::U8* uuid)
 {
-    if (device.blocks < Ext4::MIN_FORMAT_BLOCKS) return false;
+    if (device.write == nullptr || uuid == nullptr || device.blocks < Ext4::MIN_FORMAT_BLOCKS) return false;
 
     const Types::U32 blocks = device.blocks > Ext4::BLOCK_BYTES * 8u ? Ext4::BLOCK_BYTES * 8u : static_cast<Types::U32>(device.blocks);
     const Types::U32 inodes = Ext4::DEFAULT_INODES;
@@ -664,6 +721,7 @@ bool Ext4::Format(const Ext4::Device& device, const Ext4::Owner& root, Types::U3
 
     fs.blocksCount = blocks;
     fs.inodesCount = inodes;
+    fs.inodesPerGroup = inodes;
     fs.inodeSize = Ext4::INODE_BYTES;
     fs.firstInode = Ext4::FIRST_INODE;
     fs.blockBitmap = 2;
@@ -743,6 +801,8 @@ bool Ext4::Format(const Ext4::Device& device, const Ext4::Owner& root, Types::U3
 
 bool Ext4::Lookup(const Ext4::Device& device, const char* path, Types::U32& inode)
 {
+    if (path == nullptr) return false;
+
     Filesystem fs;
 
     if (!Load(device, fs)) return false;
@@ -765,6 +825,8 @@ bool Ext4::Lookup(const Ext4::Device& device, const char* path, Types::U32& inod
             name[length] = cursor[length];
             ++length;
         }
+
+        if (cursor[length] != 0 && cursor[length] != '/') return false;
 
         name[length] = 0;
         cursor += length;
@@ -811,16 +873,18 @@ bool Ext4::ReadFile(const Ext4::Device& device, Types::U32 number, Types::U8* da
 {
     Ext4::Inode inode;
 
-    if (!Ext4::ReadInode(device, number, inode) || inode.size > capacity) return false;
+    if (!Ext4::ReadInode(device, number, inode) || inode.size > capacity || (inode.size != 0 && data == nullptr)) return false;
 
     length = static_cast<Types::U32>(inode.size);
+
+    if (length != 0) std::memset(data, 0, length);
 
     for (Types::U32 extent = 0; extent < inode.extentCount; ++extent)
     {
         for (Types::U32 index = 0; index < inode.extentLength[extent]; ++index)
         {
             Types::U8 block[Ext4::BLOCK_BYTES];
-            const Types::U64 position = static_cast<Types::U64>(inode.extentFirst[extent] + index) * Ext4::BLOCK_BYTES;
+            const Types::U64 position = (static_cast<Types::U64>(inode.extentFirst[extent]) + index) * Ext4::BLOCK_BYTES;
 
             if (position >= length) break;
             if (!device.read(device.context, inode.extentStart[extent] + index, block)) return false;
@@ -837,6 +901,8 @@ bool Ext4::ReadFile(const Ext4::Device& device, Types::U32 number, Types::U8* da
 bool Ext4::MakeDirectory(const Ext4::Device& device, Types::U32 parent, const char* name, const Ext4::Owner& owner, Types::U32 timestamp,
                          Types::U32& inode)
 {
+    if (name == nullptr || device.write == nullptr) return false;
+
     Filesystem fs;
     Types::U8 type = 0;
 
@@ -846,7 +912,11 @@ bool Ext4::MakeDirectory(const Ext4::Device& device, Types::U32 parent, const ch
     Types::U32 block = 0;
 
     if (!AllocateInode(device, fs, true, inode)) return false;
-    if (!AllocateBlocks(device, fs, 1, fs.inodeTable, block)) return false;
+    if (!AllocateBlocks(device, fs, 1, fs.inodeTable, block))
+    {
+        FreeInode(device, fs, inode, true);
+        return false;
+    }
 
     Types::U8 data[Ext4::BLOCK_BYTES] = {};
 
@@ -877,11 +947,17 @@ bool Ext4::MakeDirectory(const Ext4::Device& device, Types::U32 parent, const ch
 bool Ext4::WriteFile(const Ext4::Device& device, Types::U32 parent, const char* name, const Types::U8* data, Types::U32 length,
                      const Ext4::Owner& owner, Types::U32 timestamp)
 {
+    if (name == nullptr || device.write == nullptr || (length != 0 && data == nullptr)) return false;
+
     Filesystem fs;
     Types::U32 existing = 0;
     Types::U8 type = 0;
 
     if (!Load(device, fs)) return false;
+
+    const Types::U64 blocks64 = (static_cast<Types::U64>(length) + Ext4::BLOCK_BYTES - 1u) / Ext4::BLOCK_BYTES;
+
+    if (blocks64 > 32768u || blocks64 > fs.blocksCount) return false;
 
     if (FindEntry(device, fs, parent, name, existing, &type))
     {
@@ -890,7 +966,7 @@ bool Ext4::WriteFile(const Ext4::Device& device, Types::U32 parent, const char* 
         if (!ReleaseInode(device, fs, existing)) return false;
     }
 
-    const Types::U32 blocks = (length + Ext4::BLOCK_BYTES - 1u) / Ext4::BLOCK_BYTES;
+    const Types::U32 blocks = static_cast<Types::U32>(blocks64);
     Types::U32 inode = 0;
     Types::U32 start = 0;
     Extents extents = {};
@@ -899,7 +975,11 @@ bool Ext4::WriteFile(const Ext4::Device& device, Types::U32 parent, const char* 
 
     if (blocks != 0)
     {
-        if (!AllocateBlocks(device, fs, blocks, fs.inodeTable, start)) return false;
+        if (!AllocateBlocks(device, fs, blocks, fs.inodeTable, start))
+        {
+            FreeInode(device, fs, inode, false);
+            return false;
+        }
 
         extents.count = 1;
         extents.length[0] = blocks;

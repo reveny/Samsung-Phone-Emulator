@@ -749,25 +749,55 @@ static bool SaveHvf(Snapshot::Writer& writer)
 
 static bool LoadHvf(Snapshot::Reader& reader)
 {
-    Types::U64 magic = 0, imageBytes = 0, gicBytes = 0, pages = 0;
+    Types::U64 magic = 0, imageBytes = 0, savedCounter = 0, kernelOffset = 0, gicBytes = 0, pages = 0;
     Types::U32 version = 0, count = 0, returnsReady = 0;
     if (!reader.ReadU64(magic) || !reader.ReadU32(version) || !reader.ReadU32(count) || !reader.ReadU64(imageBytes) ||
-        !reader.ReadU64(gSavedCounter) || !reader.ReadU64(gKernelOffset) || !reader.ReadU32(returnsReady))
+        !reader.ReadU64(savedCounter) || !reader.ReadU64(kernelOffset) || !reader.ReadU32(returnsReady))
         return false;
-    if (magic != SNAPSHOT_MAGIC || version != SNAPSHOT_VERSION || count != gCount || imageBytes != sizeof(CoreImage)) return false;
+    if (magic != SNAPSHOT_MAGIC || version != SNAPSHOT_VERSION || count != gCount || count > Types::NUM_CORES ||
+        imageBytes != sizeof(CoreImage))
+        return false;
+
+    std::vector<CoreImage> images(gCount);
     for (Types::U32 index = 0; index < gCount; ++index)
-        if (!reader.ReadBytes(&gImages[index], sizeof(CoreImage))) return false;
+    {
+        if (!reader.ReadBytes(&images[index], sizeof(CoreImage))) return false;
+        if (images[index].arm32.returnCount > 4) return false;
+    }
+
     if (!reader.ReadU64(gicBytes)) return false;
-    gGicImage.resize(gicBytes);
-    if (!reader.ReadBytes(gGicImage.data(), gicBytes) || !reader.ReadU64(pages)) return false;
-    gReadOnlyPages.clear();
+    if (gicBytes > reader.Remaining() || gicBytes > 64ull * 1024ull * 1024ull) return false;
+
+    std::vector<Types::U8> gicImage(gicBytes);
+    if (!reader.ReadBytes(gicImage.data(), gicBytes) || !reader.ReadU64(pages)) return false;
+    if (pages > reader.Remaining() / sizeof(Types::U64)) return false;
+
+    std::vector<Types::U64> roPages;
+    roPages.reserve(static_cast<size_t>(pages));
     for (Types::U64 index = 0; index < pages; ++index)
     {
         Types::U64 page = 0;
-        if (!reader.ReadU64(page) || !Memory::IsRam(page)) return false;
+        if (!reader.ReadU64(page) || !Memory::IsRam(page) || (page & (GUEST_PAGE_BYTES - 1)) != 0) return false;
+        roPages.push_back(page);
+    }
+
+    for (const Types::U64 oldPage : gReadOnlyPages)
+    {
+        if (!Check(hv_vm_protect(oldPage, GUEST_PAGE_BYTES, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC),
+                   "clear RKP protection"))
+            return false;
+    }
+    gReadOnlyPages.clear();
+    for (const Types::U64 page : roPages)
+    {
         if (!Check(hv_vm_protect(page, GUEST_PAGE_BYTES, HV_MEMORY_READ | HV_MEMORY_EXEC), "restore RKP protection")) return false;
         gReadOnlyPages.insert(page);
     }
+
+    gSavedCounter = savedCounter;
+    gKernelOffset = kernelOffset;
+    for (Types::U32 index = 0; index < gCount; ++index) gImages[index] = images[index];
+    gGicImage = std::move(gicImage);
     gReturnsReady = returnsReady != 0;
     gRestorePending = true;
     gGicRestored = false;
@@ -818,6 +848,21 @@ static Types::U32 CreatedCores()
     return created;
 }
 
+static void CloneSidecar(const char* diskPath, const char* snapshotPath, const char* suffix)
+{
+    char source[SNAPSHOT_PATH_CAPACITY + 32];
+    char destination[SNAPSHOT_PATH_CAPACITY + 32];
+    const int srcLen = std::snprintf(source, sizeof(source), "%s%s", diskPath, suffix);
+    const int dstLen = std::snprintf(destination, sizeof(destination), "%s.disk%s", snapshotPath, suffix);
+    if (srcLen <= 0 || static_cast<size_t>(srcLen) >= sizeof(source) || dstLen <= 0 ||
+        static_cast<size_t>(dstLen) >= sizeof(destination))
+    {
+        LOG_WARN(Log::Category::Machine, "hvf: sidecar path for %s exceeds limit, skipping clone", suffix);
+        return;
+    }
+    if (access(source, F_OK) == 0) Snapshot::CloneFile(source, destination);
+}
+
 static void TakeSnapshot(std::unique_lock<std::mutex>& lock)
 {
     char path[SNAPSHOT_PATH_CAPACITY];
@@ -844,14 +889,9 @@ static void TakeSnapshot(std::unique_lock<std::mutex>& lock)
         const Types::Status status = Snapshot::Save(options);
         if (Types::IsOk(status) && Devices::DiskAttached())
         {
-            char source[SNAPSHOT_PATH_CAPACITY + 32];
-            char destination[SNAPSHOT_PATH_CAPACITY + 32];
-            std::snprintf(source, sizeof(source), "%s.k250a", Devices::DiskPath());
-            std::snprintf(destination, sizeof(destination), "%s.disk.k250a", path);
-            if (access(source, F_OK) == 0) Snapshot::CloneFile(source, destination);
-            std::snprintf(source, sizeof(source), "%s%s", Devices::DiskPath(), EfsOverlay::SUFFIX);
-            std::snprintf(destination, sizeof(destination), "%s.disk%s", path, EfsOverlay::SUFFIX);
-            if (access(source, F_OK) == 0) Snapshot::CloneFile(source, destination);
+            CloneSidecar(Devices::DiskPath(), path, ".k250a");
+            CloneSidecar(Devices::DiskPath(), path, ".hwvault");
+            CloneSidecar(Devices::DiskPath(), path, EfsOverlay::SUFFIX);
         }
         if (Types::IsOk(status))
             LOG_INFO(Log::Category::Machine, "hvf: snapshot %s written: pause %llu ms, save %llu ms, %llu bytes, %llu RAM pages", path,
@@ -1184,16 +1224,17 @@ static Types::U32 ReadBe32(const Types::U8* bytes)
 
 bool Hvf::PatchDeviceTree(void* bytes, Types::U64 length)
 {
-    if (length < 40) return false;
+    if (!bytes || length < 40) return false;
     auto* data = static_cast<Types::U8*>(bytes);
     Types::U64 offset = ReadBe32(data + 8);
     const Types::U64 strings = ReadBe32(data + 12);
+    if (offset >= length || strings >= length) return false;
     bool timer[64] = {};
     unsigned depth = 0;
     bool found = false;
     uint64_t frequency = 0;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    while (offset + 4 <= length)
+    while (offset <= length && length - offset >= 4)
     {
         const auto token = ReadBe32(data + offset);
         offset += 4;
@@ -1203,23 +1244,29 @@ bool Hvf::PatchDeviceTree(void* bytes, Types::U64 length)
             const auto* end = static_cast<const Types::U8*>(std::memchr(data + offset, 0, length - offset));
             if (!end) return false;
             timer[depth++] = std::strcmp(reinterpret_cast<char*>(data + offset), "timer") == 0;
-            offset = (end - data + 4) & ~Types::U64(3);
+            const Types::U64 next = static_cast<Types::U64>(end - data) + 1;
+            offset = (next + 3) & ~Types::U64(3);
+            if (offset > length) return false;
         }
         else if (token == 2) { if (!depth) return false; --depth; }
         else if (token == 3)
         {
-            if (!depth || offset + 8 > length) return false;
-            const auto size = ReadBe32(data + offset);
-            const Types::U64 name = strings + ReadBe32(data + offset + 4);
+            if (!depth || length - offset < 8) return false;
+            const Types::U64 size = ReadBe32(data + offset);
+            const Types::U64 nameOffset = ReadBe32(data + offset + 4);
             offset += 8;
-            if (offset + size > length || name >= length || !std::memchr(data + name, 0, length - name)) return false;
+            if (size > length - offset || nameOffset >= length - strings) return false;
+            const Types::U64 name = strings + nameOffset;
+            if (!std::memchr(data + name, 0, length - name)) return false;
             if (timer[depth - 1] && size == 4 && std::strcmp(reinterpret_cast<char*>(data + name), "clock-frequency") == 0)
             {
                 for (unsigned i = 0; i < 4; ++i) data[offset + i] = frequency >> ((3 - i) * 8);
                 found = true;
                 LOG_INFO(Log::Category::Machine, "hvf: architectural timer frequency %llu Hz", frequency);
             }
-            offset = (offset + size + 3) & ~Types::U64(3);
+            const Types::U64 padded = (size + 3) & ~Types::U64(3);
+            if (padded > length - offset) return false;
+            offset += padded;
         }
         else if (token == 9) return found;
         else if (token != 4) return false;

@@ -50,6 +50,7 @@
 #include "Wlan.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -529,6 +530,60 @@ static bool PageIsZero(const Types::U8* page, Types::U64 length)
     return true;
 }
 
+static bool WriteAllFd(int descriptor, const void* source, Types::U64 length)
+{
+    const Types::U8* raw = static_cast<const Types::U8*>(source);
+    Types::U64 sent = 0;
+
+    while (sent < length)
+    {
+        const ssize_t written = write(descriptor, raw + sent, static_cast<size_t>(length - sent));
+
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+
+        sent = sent + static_cast<Types::U64>(written);
+    }
+
+    return true;
+}
+
+static bool PwriteAllFd(int descriptor, const void* source, Types::U64 length, Types::U64 offset)
+{
+    const Types::U8* raw = static_cast<const Types::U8*>(source);
+    Types::U64 sent = 0;
+
+    while (sent < length)
+    {
+        const ssize_t written = pwrite(descriptor, raw + sent, static_cast<size_t>(length - sent), static_cast<off_t>(offset + sent));
+
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+
+        sent = sent + static_cast<Types::U64>(written);
+    }
+
+    return true;
+}
+
+static bool PreadAllFd(int descriptor, void* destination, Types::U64 length, Types::U64 offset)
+{
+    Types::U8* raw = static_cast<Types::U8*>(destination);
+    Types::U64 received = 0;
+
+    while (received < length)
+    {
+        const ssize_t got = pread(descriptor, raw + received, static_cast<size_t>(length - received), static_cast<off_t>(offset + received));
+
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+
+        received = received + static_cast<Types::U64>(got);
+    }
+
+    return true;
+}
+
 bool Snapshot::Writer::WriteBytes(const void* source, Types::U64 length)
 {
     if (failed) return false;
@@ -538,7 +593,7 @@ bool Snapshot::Writer::WriteBytes(const void* source, Types::U64 length)
 
     const Types::U8* raw = static_cast<const Types::U8*>(source);
 
-    if (used + length <= Snapshot::STREAM_BUFFER_BYTES)
+    if (used <= Snapshot::STREAM_BUFFER_BYTES && length <= Snapshot::STREAM_BUFFER_BYTES - used)
     {
         std::memcpy(buffer + used, raw, length);
         used = used + length;
@@ -547,36 +602,18 @@ bool Snapshot::Writer::WriteBytes(const void* source, Types::U64 length)
         return true;
     }
 
-    Types::U64 flushed = 0;
-
-    while (flushed < used)
+    if (!WriteAllFd(descriptor, buffer, used))
     {
-        const ssize_t written = write(descriptor, buffer + flushed, static_cast<size_t>(used - flushed));
-
-        if (written <= 0)
-        {
-            failed = true;
-            return false;
-        }
-
-        flushed = flushed + static_cast<Types::U64>(written);
+        failed = true;
+        return false;
     }
 
     used = 0;
 
-    Types::U64 sent = 0;
-
-    while (sent < length)
+    if (!WriteAllFd(descriptor, raw, length))
     {
-        const ssize_t written = write(descriptor, raw + sent, static_cast<size_t>(length - sent));
-
-        if (written <= 0)
-        {
-            failed = true;
-            return false;
-        }
-
-        sent = sent + static_cast<Types::U64>(written);
+        failed = true;
+        return false;
     }
 
     position = position + length;
@@ -775,7 +812,7 @@ static bool LoadMemory(Snapshot::Reader& reader)
 
         Types::U8* host = static_cast<Types::U8*>(Memory::HostPointer(liveBase));
 
-        if (!host || liveBase != base || liveSize != size || pageSize != Types::PAGE_SIZE)
+        if (!host || liveBase != base || liveSize != size || pageSize != Types::PAGE_SIZE || (size & Types::PAGE_MASK) != 0)
         {
             SetError("the snapshot was taken with a different guest RAM layout");
             return false;
@@ -815,7 +852,7 @@ static bool LoadMemory(Snapshot::Reader& reader)
 
             if (!payload) return false;
 
-            if ((pageNumber << Types::PAGE_SHIFT) + Types::PAGE_SIZE > size)
+            if (pageNumber >= (size >> Types::PAGE_SHIFT))
             {
                 SetError("the snapshot holds a guest RAM page outside the bank");
                 return false;
@@ -2603,7 +2640,7 @@ Types::Status Snapshot::Save(const Snapshot::SaveOptions& options)
 
     Types::U8 header[HEADER_BYTES] = {};
 
-    if (write(descriptor, header, HEADER_BYTES) != static_cast<ssize_t>(HEADER_BYTES))
+    if (!WriteAllFd(descriptor, header, HEADER_BYTES))
     {
         std::free(buffer);
         close(descriptor);
@@ -2674,10 +2711,10 @@ Types::Status Snapshot::Save(const Snapshot::SaveOptions& options)
         if (options.bindDisk && marker.attached != 0)
         {
             char clonePath[PATH_CAPACITY];
+            const int cloneLen = std::snprintf(clonePath, PATH_CAPACITY, "%s.disk", options.path);
 
-            std::snprintf(clonePath, PATH_CAPACITY, "%s.disk", options.path);
-
-            if (Types::IsOk(Snapshot::CloneFile(diskPath, clonePath)))
+            if (cloneLen > 0 && static_cast<Types::U64>(cloneLen) < PATH_CAPACITY &&
+                Types::IsOk(Snapshot::CloneFile(diskPath, clonePath)))
             {
                 NoteClone(clonePath, marker);
             }
@@ -2707,20 +2744,7 @@ Types::Status Snapshot::Save(const Snapshot::SaveOptions& options)
         if (!writer.WriteBytes(encoded, DIRECTORY_ENTRY_BYTES)) ok = false;
     }
 
-    Types::U64 flushed = 0;
-
-    while (ok && flushed < writer.used)
-    {
-        const ssize_t written = write(descriptor, buffer + flushed, static_cast<size_t>(writer.used - flushed));
-
-        if (written <= 0)
-        {
-            ok = false;
-            break;
-        }
-
-        flushed = flushed + static_cast<Types::U64>(written);
-    }
+    if (ok && !WriteAllFd(descriptor, buffer, writer.used)) ok = false;
 
     writer.used = 0;
 
@@ -2744,7 +2768,7 @@ Types::Status Snapshot::Save(const Snapshot::SaveOptions& options)
         StoreLittle64(header + 72, markerOffset);
         StoreLittle64(header + 80, gMissingCount);
 
-        if (pwrite(descriptor, header, HEADER_BYTES, 0) != static_cast<ssize_t>(HEADER_BYTES))
+        if (!PwriteAllFd(descriptor, header, HEADER_BYTES, 0))
         {
             SetError("the snapshot header could not be finalised");
             ok = false;
@@ -2793,7 +2817,7 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
 
     struct stat info;
 
-    if (fstat(descriptor, &info) != 0 || static_cast<Types::U64>(info.st_size) < HEADER_BYTES)
+    if (fstat(descriptor, &info) != 0 || info.st_size < 0 || static_cast<Types::U64>(info.st_size) < HEADER_BYTES)
     {
         close(descriptor);
         SetError("the snapshot file is too short to hold a header");
@@ -2846,8 +2870,8 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
         return Types::Status::InvalidArgument;
     }
 
-    if (directoryOffset > fileBytes || directoryCount > Snapshot::MODULE_COUNT + 1 ||
-        directoryOffset + directoryCount * DIRECTORY_ENTRY_BYTES > fileBytes)
+    if (directoryOffset < HEADER_BYTES || directoryOffset > fileBytes || directoryCount > Snapshot::MODULE_COUNT + 1 ||
+        directoryCount * DIRECTORY_ENTRY_BYTES > fileBytes - directoryOffset)
     {
         munmap(image, static_cast<size_t>(fileBytes));
         SetError("the snapshot directory is out of range");
@@ -2864,7 +2888,14 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
         return Types::Status::Unsupported;
     }
 
-    if (markerOffset + sizeof(DiskMarker) <= fileBytes)
+    if (markerOffset < HEADER_BYTES || markerOffset > fileBytes || sizeof(DiskMarker) > fileBytes - markerOffset)
+    {
+        munmap(image, static_cast<size_t>(fileBytes));
+        SetError("the snapshot disk marker is out of range");
+
+        return Types::Status::InvalidArgument;
+    }
+
     {
         DiskMarker saved = {};
         DiskMarker live = {};
@@ -2900,6 +2931,7 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
 
     bool ok = true;
     Types::U32 restored = 0;
+    bool seenModules[Snapshot::MODULE_COUNT] = {};
 
     for (Types::U64 index = 0; index < directoryCount && ok; ++index)
     {
@@ -2918,6 +2950,15 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
         }
 
         const Snapshot::Module module = static_cast<Snapshot::Module>(moduleId);
+
+        if (seenModules[moduleId])
+        {
+            SetErrorModule("the snapshot lists a module more than once", module);
+            ok = false;
+            break;
+        }
+
+        seenModules[moduleId] = true;
 
         if (!Snapshot::ModuleRegistered(module))
         {
@@ -2942,7 +2983,7 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
             break;
         }
 
-        if (offset + payloadBytes > fileBytes)
+        if (offset < HEADER_BYTES || offset > fileBytes || payloadBytes > fileBytes - offset)
         {
             SetErrorModule("a module chunk runs past the end of the snapshot", module);
             ok = false;
@@ -3025,11 +3066,11 @@ Types::Status Snapshot::Describe(const char* path, Snapshot::Info& info)
     if (descriptor < 0) return Types::Status::NotFound;
 
     Types::U8 header[HEADER_BYTES] = {};
-    const ssize_t got = pread(descriptor, header, HEADER_BYTES, 0);
+    const bool readOk = PreadAllFd(descriptor, header, HEADER_BYTES, 0);
 
     close(descriptor);
 
-    if (got != static_cast<ssize_t>(HEADER_BYTES)) return Types::Status::InvalidArgument;
+    if (!readOk) return Types::Status::InvalidArgument;
     if (LoadLittle64(header + 0) != Snapshot::FILE_MAGIC) return Types::Status::InvalidArgument;
 
     info.formatVersion = LoadLittle32(header + 8);
@@ -3071,7 +3112,18 @@ const char* Snapshot::LastError()
 
 Types::Status Snapshot::CloneFile(const char* sourcePath, const char* destinationPath)
 {
-    if (!sourcePath || !destinationPath) return Types::Status::InvalidArgument;
+    if (!sourcePath || !sourcePath[0] || !destinationPath || !destinationPath[0]) return Types::Status::InvalidArgument;
+    if (std::strcmp(sourcePath, destinationPath) == 0) return Types::Status::InvalidArgument;
+
+    struct stat sourceInfo = {};
+    if (stat(sourcePath, &sourceInfo) != 0) return Types::Status::NotFound;
+
+    struct stat destinationInfo = {};
+    if (stat(destinationPath, &destinationInfo) == 0 && sourceInfo.st_dev == destinationInfo.st_dev &&
+        sourceInfo.st_ino == destinationInfo.st_ino)
+    {
+        return Types::Status::InvalidArgument;
+    }
 
     unlink(destinationPath);
 
