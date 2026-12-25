@@ -28,7 +28,7 @@ static Types::Status AccessWrite(void* context, Types::U64 address, const void* 
 
 Surface::Access GpuSurface::AccessFor(const GpuMemory::Space* space)
 {
-    Surface::Access access;
+    Surface::Access access = {};
     access.read = AccessRead;
     access.write = AccessWrite;
     access.context = const_cast<GpuMemory::Space*>(space);

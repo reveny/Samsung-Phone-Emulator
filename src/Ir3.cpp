@@ -1,5 +1,6 @@
 #include "Ir3.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -2317,6 +2318,7 @@ static void ExecuteAlias(Ctx& c, const Instr& instr, U64 mask)
     Ir3::AliasEntry& entry = group.aliases[group.aliasCount++];
     entry.component = instr.dst.num;
     entry.half = instr.aliasTypeSize == 0u;
+    std::memset(entry.value, 0, sizeof(entry.value));
 
     ForLanes(mask, [&](U32 lane) {
         const Src& src = instr.src[0];
@@ -3039,7 +3041,7 @@ bool Ir3::Load(const U32* dwords, U32 dwordCount, U32 gen, bool mergedRegs, Prog
     }
 
     out.fullComponents = UsedComponents(out.decoded, mergedRegs);
-    out.writesConsts = std::any_of(out.decoded.begin(), out.decoded.end(), [](const Instr& instr) { return instr.op == Op::Stc; });
+    out.writesConsts = std::any_of(out.decoded.begin(), out.decoded.end(), [](const Instr& instr) { return instr.op == Op::Stc || instr.op == Op::LdcK; });
     out.constLimit = ConstLimit(out.decoded);
 
     return true;
@@ -3058,7 +3060,7 @@ void Ir3::InitGroup(Group& group, U32 laneCount, bool mergedRegs, U32 fullCompon
 
     if (group.regs.size() != size) group.regs.resize(size);
 
-    std::fill(group.regs.begin(), group.regs.begin() + static_cast<std::ptrdiff_t>(fullComponents) * laneCount, 0u);
+    std::fill(group.regs.begin(), group.regs.end(), 0u);
 
     const std::size_t halfSize = mergedRegs ? 0u : static_cast<std::size_t>(HALF_COMPONENTS) * laneCount;
 

@@ -727,6 +727,8 @@ static void IntfWrite(Types::U32 intfIndex, Types::U64 offset, Types::U32 word)
 
 static Types::U64 PanelScanPeriodNanos()
 {
+    std::lock_guard<std::mutex> lock(panelMutex);
+
     if ((panel.registers[0][Mdss::PANEL_REFRESH_REGISTER][0] & Mdss::PANEL_REFRESH_NORMAL) != 0u) return Mdss::VSYNC_PERIOD_NANOS;
 
     return Mdss::HIGH_SPEED_VSYNC_PERIOD_NANOS;
@@ -734,7 +736,13 @@ static Types::U64 PanelScanPeriodNanos()
 
 static Types::U64 FramePeriodNanos()
 {
-    const Types::U8 control = panel.registers[0][Mdss::PANEL_TE_REGISTER][Mdss::PANEL_TE_SKIP_INDEX];
+    Types::U8 control = 0u;
+
+    {
+        std::lock_guard<std::mutex> lock(panelMutex);
+        control = panel.registers[0][Mdss::PANEL_TE_REGISTER][Mdss::PANEL_TE_SKIP_INDEX];
+    }
+
     const Types::U64 frames = (control & Mdss::PANEL_TE_ENABLE) != 0u ? ((control >> 1) & Mdss::PANEL_TE_SKIP_MASK) + 1u : 1u;
 
     return PanelScanPeriodNanos() * frames;
@@ -759,9 +767,11 @@ static bool TearLineCount(Types::U32 intfIndex, Types::U64& line)
 
     if ((regs[Mdss::INTF_TEAR_CHECK_EN / 4u] & 1u) == 0u || count == 0u || start == 0u || lastTearNanos == 0u) return false;
 
-    const Types::U64 elapsed = Clock::GuestNanos() - lastTearNanos;
+    const Types::U64 now = Clock::GuestNanos();
+    const Types::U64 elapsed = now >= lastTearNanos ? now - lastTearNanos : 0ull;
 
-    line = start + elapsed * Mdss::TEAR_VSYNC_CLOCK_HZ / (count * 1000000000ull);
+    line = start + static_cast<Types::U64>(static_cast<__uint128_t>(elapsed) * Mdss::TEAR_VSYNC_CLOCK_HZ /
+                                           (static_cast<__uint128_t>(count) * 1000000000ull));
 
     if (height != 0u) line %= height + 1u;
 
@@ -786,16 +796,16 @@ Types::U64 Mdss::LinkTransferNanos()
     const Types::U64 compressedPackets = packetField == 2u ? 4u : packetField + 1u;
     const Types::U64 packets = (compression & Mdss::DSI_COMPRESSION_ENABLE) != 0u ? compressedPackets
                                                                                    : (lineBytes + packetBytes - 2u) / (packetBytes - 1u);
-    const Types::U64 wireBytes = lines * packets * (packetBytes + Mdss::DSI_LONG_PACKET_OVERHEAD_BYTES);
+    const __uint128_t wireBytes = static_cast<__uint128_t>(lines) * packets * (packetBytes + Mdss::DSI_LONG_PACKET_OVERHEAD_BYTES);
 
-    return wireBytes * 8ull * 1000000000ull / (Mdss::DSI_LANE_BIT_RATE_HZ * lanes);
+    return static_cast<Types::U64>(wireBytes * 8u * 1000000000ull / (static_cast<__uint128_t>(Mdss::DSI_LANE_BIT_RATE_HZ) * lanes));
 }
 
 static Types::U64 TransferDeadline(Types::U64 now)
 {
     const Types::U32* regs = intfRegs[Mdss::PRIMARY_INTF_INDEX];
     const Types::U64 count = regs[Mdss::INTF_TEAR_SYNC_CONFIG_VSYNC / 4u] & Mdss::TEAR_VSYNC_COUNT_MASK;
-    const Types::U64 lines = regs[Mdss::INTF_TEAR_VSYNC_INIT_VAL / 4u];
+    const Types::U64 lines = regs[Mdss::INTF_TEAR_VSYNC_INIT_VAL / 4u] & Mdss::TEAR_LINE_MASK;
 
     if (Mdss::TransferLineNanos() == 0u || lines == 0u) return now + FramePeriodNanos();
 
@@ -804,7 +814,7 @@ static Types::U64 TransferDeadline(Types::U64 now)
 
     if (link != 0u) return start + link;
 
-    return start + lines * count * 1000000000ull / Mdss::TEAR_VSYNC_CLOCK_HZ;
+    return start + static_cast<Types::U64>(static_cast<__uint128_t>(lines) * count * 1000000000ull / Mdss::TEAR_VSYNC_CLOCK_HZ);
 }
 
 static void NoteEvent(Types::U64 when)
@@ -1448,6 +1458,7 @@ static void DsiPanelWrite(Types::U32 port, const Types::U8* bytes, Types::U32 le
     if (command == 0xB0u && length >= 3u)
     {
         const Types::U32 offset = length >= 4u ? (Types::U32(bytes[1]) << 8) | bytes[2] : bytes[1];
+        std::lock_guard<std::mutex> lock(panelMutex);
         panel.registerOffset[port][bytes[length - 1u]] = offset;
         return;
     }
@@ -1459,14 +1470,17 @@ static void DsiPanelWrite(Types::U32 port, const Types::U8* bytes, Types::U32 le
     }
     if (command == 0x39u) panelIdle[port] = true;
     if (command == 0x38u) panelIdle[port] = false;
-    if (command == 0x11u) panel.registers[port][0x0A][0] |= 0x10u;
-    if (command == 0x10u) panel.registers[port][0x0A][0] &= ~0x10u;
-    if (command == 0x29u) panel.registers[port][0x0A][0] |= 0x04u;
-    if (command == 0x28u) panel.registers[port][0x0A][0] &= ~0x04u;
-    const Types::U32 offset = panel.registerOffset[port][command];
-    for (Types::U32 index = 1; index < length && offset + index - 1u < 256u; ++index)
-        panel.registers[port][command][offset + index - 1u] = bytes[index];
-    if (length > 1u) panel.registerOffset[port][command] = 0u;
+    {
+        std::lock_guard<std::mutex> lock(panelMutex);
+        if (command == 0x11u) panel.registers[port][0x0A][0] |= 0x10u;
+        if (command == 0x10u) panel.registers[port][0x0A][0] &= ~0x10u;
+        if (command == 0x29u) panel.registers[port][0x0A][0] |= 0x04u;
+        if (command == 0x28u) panel.registers[port][0x0A][0] &= ~0x04u;
+        const Types::U32 offset = panel.registerOffset[port][command];
+        for (Types::U32 index = 1; index < length && offset + index - 1u < 256u; ++index)
+            panel.registers[port][command][offset + index - 1u] = bytes[index];
+        if (length > 1u) panel.registerOffset[port][command] = 0u;
+    }
     if (port == 0u && (command == Mdss::PANEL_TE_REGISTER || command == Mdss::PANEL_REFRESH_REGISTER)) RetimeTearEffect();
 }
 
@@ -1787,6 +1801,8 @@ Types::Status Mdss::RegisterAll()
 
 void Mdss::Shutdown()
 {
+    Mdss::StopEngine();
+
     ResetState();
 
     registeredCount = 0;
@@ -1965,6 +1981,8 @@ Types::U64 Mdss::LastCommitNanos()
 
 float Mdss::PanelLuminance()
 {
+    std::lock_guard<std::mutex> lock(panelMutex);
+
     const Types::U8 power = panel.registers[0][0x0A][0];
 
     if (!panel.valid) return 1.0f;
@@ -2331,6 +2349,7 @@ bool Mdss::LatchedComposition(Mdss::Composition& composition)
 bool Mdss::DisplayComposition(Mdss::Composition& composition)
 {
     const bool valid = LatchedComposition(composition);
+    std::lock_guard<std::mutex> lock(panelMutex);
     if (panel.valid)
     {
         composition.width = DCS_PANEL_WIDTH;
@@ -2341,14 +2360,19 @@ bool Mdss::DisplayComposition(Mdss::Composition& composition)
 
 Types::Status Mdss::ReadDisplay(const Mdss::Composition& composition, Types::U8* rgba, Types::U64 capacity, Scanout::Report& report)
 {
-    if (!panel.valid) return Scanout::Compose(composition, rgba, capacity, report);
-    if (!rgba || capacity < DCS_PANEL_BYTES) return Types::Status::InvalidArgument;
-    std::lock_guard<std::mutex> lock(panelMutex);
-    std::memcpy(rgba, panel.pixels, DCS_PANEL_BYTES);
-    report = panelReport;
-    report.width = DCS_PANEL_WIDTH;
-    report.height = DCS_PANEL_HEIGHT;
-    return static_cast<Types::Status>(panel.status);
+    {
+        std::lock_guard<std::mutex> lock(panelMutex);
+        if (panel.valid)
+        {
+            if (!rgba || capacity < DCS_PANEL_BYTES) return Types::Status::InvalidArgument;
+            std::memcpy(rgba, panel.pixels, DCS_PANEL_BYTES);
+            report = panelReport;
+            report.width = DCS_PANEL_WIDTH;
+            report.height = DCS_PANEL_HEIGHT;
+            return static_cast<Types::Status>(panel.status);
+        }
+    }
+    return Scanout::Compose(composition, rgba, capacity, report);
 }
 
 Smmu::Mapping Mdss::ScanoutPhysical(Types::U64 deviceAddress, Types::GuestPhys& physical)
@@ -2407,6 +2431,7 @@ void Mdss::ClearSourceSnapshot(Mdss::SourceSnapshot& snapshot)
 bool Mdss::CaptureSourceSpan(Mdss::SourceSnapshot& snapshot, Types::U64 deviceAddress, Types::U64 length)
 {
     if (length == 0u || length > Mdss::SOURCE_SNAPSHOT_MAX_SPAN_BYTES || snapshot.spanCount >= Mdss::SOURCE_SNAPSHOT_SPANS) return false;
+    if (deviceAddress > ~0ull - (length - 1ull)) return false;
 
     const Types::U64 firstPage = deviceAddress >> Smmu::PAGE_SHIFT;
     const Types::U64 endPage = (deviceAddress + length - 1ull) >> Smmu::PAGE_SHIFT;
@@ -2418,8 +2443,11 @@ bool Mdss::CaptureSourceSpan(Mdss::SourceSnapshot& snapshot, Types::U64 deviceAd
         if (firstPage >= span.firstPage && endPage < span.firstPage + span.pageCount) return true;
     }
 
+    static constexpr Types::U64 MAX_TOTAL_SNAPSHOT_PAGES = (Mdss::SOURCE_SNAPSHOT_MAX_SPAN_BYTES * 4ull) / Smmu::PAGE_BYTES;
     const Types::U64 pageIndex = snapshot.pages.size();
     const Types::U64 pageCount = endPage - firstPage + 1ull;
+
+    if (pageCount > MAX_TOTAL_SNAPSHOT_PAGES || pageIndex > MAX_TOTAL_SNAPSHOT_PAGES - pageCount) return false;
 
     snapshot.pages.resize(pageIndex + pageCount);
     snapshot.bytes.resize((pageIndex + pageCount) * Smmu::PAGE_BYTES);

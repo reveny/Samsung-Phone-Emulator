@@ -35,6 +35,13 @@ using Prefetch = GpuState::Prefetch;
 using Setup = GpuState::Setup;
 
 static constexpr Types::U32 NO_LOCATION = 0xFFFFFFFFu;
+static constexpr Types::U32 MAX_PROGRAM_UNITS = 0x10000u;
+static constexpr Types::U64 MAX_STAGING_BYTES = 256ull * 1024ull * 1024ull;
+static constexpr Types::U32 MAX_CPU_DRAW_INDICES = 1u << 22;
+static constexpr Types::U64 MAX_CPU_DRAW_JOBS = 2ull << 20;
+static constexpr Types::U32 MAX_WORKGROUP_THREADS = 1024u;
+static constexpr Types::U64 MAX_COMPUTE_SCRATCH_BYTES = 64ull * 1024ull * 1024ull;
+static constexpr Types::U64 MAX_CPU_COMPUTE_GROUPS = 1ull << 20;
 
 struct TargetState
 {
@@ -166,11 +173,11 @@ static Types::U64 HashWords(const Types::U32* words, Types::U32 count, bool merg
 static const Ir3::Program* LoadProgram(const GpuMemory::Space& space, Types::U64 base, Types::U32 offset, Types::U32 size, bool merged,
                                        Types::U64& key)
 {
-    const Types::U32 dwords = size * 32u;
-
     key = 0;
 
-    if (base == 0ull || dwords == 0u) return nullptr;
+    if (base == 0ull || size == 0u || size > MAX_PROGRAM_UNITS) return nullptr;
+
+    const Types::U32 dwords = size * 32u;
 
     static thread_local std::vector<Types::U32> words;
 
@@ -390,6 +397,8 @@ static bool DecodeSetup(const GpuExec::Context& context, const GpuExec::Draw& dr
     static constexpr Types::I32 POSITIONS_4[4][2] = { { 96, 32 }, { 224, 96 }, { 32, 160 }, { 160, 224 } };
 
     setup.samples = 1u << (regs[GpuRegs::RB_RAS_MSAA_CNTL] & 3u);
+
+    if (setup.samples > 4u) return Fail(GpuDraw::Failure::Multisample, draw, setup.samples);
 
     for (Types::U32 sample = 0; sample < 4u; ++sample)
     {
@@ -1288,25 +1297,6 @@ struct VertexWork
     std::atomic<Types::U64> outOfBounds;
 };
 
-static bool WritesConstsAfterPreamble(const Ir3::Program& program)
-{
-    std::size_t start = 0u;
-
-    for (std::size_t pc = 0; pc < program.decoded.size(); ++pc)
-    {
-        if (program.decoded[pc].op == Ir3Isa::Op::Shpe) start = pc + 1u;
-    }
-
-    for (std::size_t pc = start; pc < program.decoded.size(); ++pc)
-    {
-        const Ir3Isa::Op op = program.decoded[pc].op;
-
-        if (op == Ir3Isa::Op::Stc || op == Ir3Isa::Op::LdcK) return true;
-    }
-
-    return false;
-}
-
 static bool ShadeWave(VertexWork& work, ShaderScope& scope, Ir3::Environment& environment, Ir3::Group& group, Types::U32 wave)
 {
     const Setup& setup = *work.setup;
@@ -1456,7 +1446,7 @@ static bool ShadeVertices(const GpuExec::Context& context, const GpuMemory::Spac
     work.vertices = &vertices;
     work.waves = static_cast<Types::U32>((jobs.size() + Ir3::MAX_LANES - 1u) / Ir3::MAX_LANES);
     work.bands = 1u;
-    work.privateConsts = WritesConstsAfterPreamble(*program);
+    work.privateConsts = program->writesConsts;
     work.failed.store(false);
     work.outOfBounds.store(0u);
 
@@ -1466,7 +1456,7 @@ static bool ShadeVertices(const GpuExec::Context& context, const GpuMemory::Spac
 
     if (!ShadeWave(work, scope, environment, vertexGroup, 0u)) return false;
 
-    const Types::U32 bands = std::min(GpuBands::Count(), work.waves - 1u);
+    const Types::U32 bands = GpuMemory::IsRecording() ? 1u : std::min(GpuBands::Count(), work.waves - 1u);
 
     if (bands > 1u)
     {
@@ -1496,9 +1486,11 @@ static void ToWindow(const Setup& setup, Vertex& vertex)
     const float x = vertex.clip[0] / w;
     const float y = vertex.clip[1] / w;
     const float z = vertex.clip[2] / w;
+    const float wx = x * setup.viewport[1] + setup.viewport[0];
+    const float wy = y * setup.viewport[3] + setup.viewport[2];
 
-    vertex.window[0] = std::max(-GpuDraw::WINDOW_LIMIT, std::min(GpuDraw::WINDOW_LIMIT, x * setup.viewport[1] + setup.viewport[0]));
-    vertex.window[1] = std::max(-GpuDraw::WINDOW_LIMIT, std::min(GpuDraw::WINDOW_LIMIT, y * setup.viewport[3] + setup.viewport[2]));
+    vertex.window[0] = std::isnan(wx) ? 0.0f : std::clamp(wx, -GpuDraw::WINDOW_LIMIT, GpuDraw::WINDOW_LIMIT);
+    vertex.window[1] = std::isnan(wy) ? 0.0f : std::clamp(wy, -GpuDraw::WINDOW_LIMIT, GpuDraw::WINDOW_LIMIT);
     vertex.window[2] = z * setup.viewport[5] + setup.viewport[4];
 }
 
@@ -1620,8 +1612,11 @@ static bool OpenBuffer(TargetState& state, const GpuMemory::Space& space, const 
 
     const Types::U32 rectWidth = static_cast<Types::U32>(state.rect.x2 - state.rect.x1 + 1);
     const Types::U32 rectHeight = static_cast<Types::U32>(state.rect.y2 - state.rect.y1 + 1);
+    const Types::U64 bufferBytes = static_cast<Types::U64>(rectWidth) * samples * rectHeight * state.bytes;
 
-    state.pixels.assign(static_cast<std::size_t>(rectWidth) * samples * rectHeight * state.bytes, 0u);
+    if (bufferBytes > MAX_STAGING_BYTES) return false;
+
+    state.pixels.assign(static_cast<std::size_t>(bufferBytes), 0u);
 
     const Types::Status status = Surface::ReadPixels(state.view, static_cast<Types::U32>(state.rect.x1 - state.offsetX) * samples,
                                                      static_cast<Types::U32>(state.rect.y1 - state.offsetY), rectWidth * samples, rectHeight,
@@ -2283,7 +2278,7 @@ static double QuantizeDepth(const TargetState& depth, double z)
 
     if (maximum == 0.0) return static_cast<double>(static_cast<float>(z));
 
-    const float clamped = static_cast<float>(std::clamp(z, 0.0, 1.0));
+    const float clamped = std::isnan(z) ? 0.0f : static_cast<float>(std::clamp(z, 0.0, 1.0));
 
     return static_cast<double>(std::floor(std::fma(clamped, static_cast<float>(maximum), 0.5f)));
 }
@@ -2321,7 +2316,14 @@ static bool DepthSample(TargetState& depth, const Setup& setup, Types::I32 x, Ty
 
     if (texel == nullptr) return false;
 
-    if (((setup.depthControl >> 5) & 1u) != 0u) z = std::clamp(z, static_cast<double>(setup.depthClampMin), static_cast<double>(setup.depthClampMax));
+    if (((setup.depthControl >> 5) & 1u) != 0u && !std::isnan(z) &&
+        !std::isnan(setup.depthClampMin) && !std::isnan(setup.depthClampMax))
+    {
+        const double low = static_cast<double>(std::min(setup.depthClampMin, setup.depthClampMax));
+        const double high = static_cast<double>(std::max(setup.depthClampMin, setup.depthClampMax));
+
+        z = std::clamp(z, low, high);
+    }
 
     const double quantized = QuantizeDepth(depth, z);
     const bool tested = (setup.depthControl & 1u) != 0u;
@@ -2332,12 +2334,27 @@ static bool DepthSample(TargetState& depth, const Setup& setup, Types::I32 x, Ty
     return passed;
 }
 
-static Types::I64 EdgeValue(Types::I64 ax, Types::I64 ay, Types::I64 bx, Types::I64 by, Types::I64 px, Types::I64 py)
+static __int128 EdgeValue(Types::I64 ax, Types::I64 ay, Types::I64 bx, Types::I64 by, Types::I64 px, Types::I64 py)
 {
-    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    return static_cast<__int128>(bx - ax) * static_cast<__int128>(py - ay) -
+           static_cast<__int128>(by - ay) * static_cast<__int128>(px - ax);
 }
 
-static Types::I64 WindowArea(const Triangle& triangle)
+static void DepthScaleWide(const float z[3], __int128 area, float scaled[3])
+{
+    const float divisor = area != 0 ? static_cast<float>(area) : 1.0f;
+
+    scaled[0] = z[0];
+    scaled[1] = (z[1] - z[0]) / divisor;
+    scaled[2] = (z[2] - z[0]) / divisor;
+}
+
+static float InterpolateDepthWide(const float scaled[3], __int128 edge1, __int128 edge2)
+{
+    return std::fma(static_cast<float>(edge1), scaled[1], std::fma(static_cast<float>(edge2), scaled[2], scaled[0]));
+}
+
+static __int128 WindowArea(const Triangle& triangle)
 {
     const double scale = static_cast<double>(1u << GpuDraw::SUBPIXEL_BITS);
     Types::I64 vx[3];
@@ -2354,7 +2371,7 @@ static Types::I64 WindowArea(const Triangle& triangle)
 
 static bool FaceCulled(const Setup& setup, const Triangle& triangle)
 {
-    const Types::I64 area2 = WindowArea(triangle);
+    const __int128 area2 = WindowArea(triangle);
 
     if (area2 == 0) return false;
 
@@ -2751,7 +2768,7 @@ static bool Rasterize(const GpuExec::Draw& draw, const Setup& setup, RasterState
         vy[index] = static_cast<Types::I64>(std::llround(static_cast<double>(triangle.vertex[index].window[1]) * scale));
     }
 
-    const Types::I64 area2 = EdgeValue(vx[0], vy[0], vx[1], vy[1], vx[2], vy[2]);
+    const __int128 area2 = EdgeValue(vx[0], vy[0], vx[1], vy[1], vx[2], vy[2]);
 
     if (area2 == 0) return true;
 
@@ -2763,7 +2780,7 @@ static bool Rasterize(const GpuExec::Draw& draw, const Setup& setup, RasterState
     const float depthZ[3] = { triangle.vertex[0].window[2] + depthOffset, triangle.vertex[1].window[2] + depthOffset,
                               triangle.vertex[2].window[2] + depthOffset };
 
-    GpuDraw::DepthScale(depthZ, area2, raster.depthScale);
+    DepthScaleWide(depthZ, area2, raster.depthScale);
 
     const bool earlyDepth = raster.depth != nullptr && (setup.depthControl & 1u) != 0u && raster.stencil == nullptr &&
                             setup.depthOutputRegid == GpuRegs::REGID_NONE;
@@ -2824,8 +2841,8 @@ static bool Rasterize(const GpuExec::Draw& draw, const Setup& setup, RasterState
                     quad.lambda[pixel][order[edge]] = static_cast<double>(EdgeValue(vx[from], vy[from], vx[to], vy[to], cx, cy)) / areaAbs;
                 }
 
-                quad.depth[pixel] = GpuDraw::InterpolateDepth(raster.depthScale, EdgeValue(vx[2], vy[2], vx[0], vy[0], cx, cy),
-                                                              EdgeValue(vx[0], vy[0], vx[1], vy[1], cx, cy));
+                quad.depth[pixel] = InterpolateDepthWide(raster.depthScale, EdgeValue(vx[2], vy[2], vx[0], vy[0], cx, cy),
+                                                         EdgeValue(vx[0], vy[0], vx[1], vy[1], cx, cy));
 
                 quad.sampleMask[pixel] = 0u;
 
@@ -2871,6 +2888,8 @@ static bool Rasterize(const GpuExec::Draw& draw, const Setup& setup, RasterState
 static bool GatherJobs(const GpuMemory::Space& space, const GpuExec::Draw& draw, const Setup& setup, Types::U32 instance,
                        std::vector<Types::U32>& indices, std::vector<VertexJob>& jobs, std::vector<Types::U32>& slots)
 {
+    if (draw.indices > MAX_CPU_DRAW_INDICES) return Fail(GpuDraw::Failure::IndexSource, draw, draw.indices);
+
     indices.resize(draw.indices);
 
     for (Types::U32 index = 0; index < draw.indices; ++index)
@@ -2993,7 +3012,7 @@ static void EmitPoint(const Setup& setup, const Vertex& vertex, std::vector<Tria
     EmitTriangle(setup, topRight, bottomRight, bottomLeft, 0u, triangles);
 }
 
-static void Assemble(const Setup& setup, const std::vector<Vertex>& vertices, const std::vector<Types::U32>& slots, Types::U32 base,
+static void Assemble(const Setup& setup, const std::vector<Vertex>& vertices, const std::vector<Types::U32>& slots, std::size_t base,
                      std::vector<Triangle>& triangles)
 {
     const Types::U32 count = static_cast<Types::U32>(slots.size());
@@ -3488,6 +3507,11 @@ static bool BuildTriangles(const GpuExec::Context& context, const GpuMemory::Spa
 
     const Types::U32 unique = static_cast<Types::U32>(jobs.size());
 
+    if (static_cast<Types::U64>(unique) * instances > MAX_CPU_DRAW_JOBS)
+    {
+        return Fail(GpuDraw::Failure::IndexSource, draw, instances);
+    }
+
     jobs.reserve(static_cast<std::size_t>(unique) * instances);
 
     for (Types::U32 instance = 1; instance < instances; ++instance)
@@ -3503,7 +3527,7 @@ static bool BuildTriangles(const GpuExec::Context& context, const GpuMemory::Spa
 
     if (!ShadeVertices(context, space, draw, setup, jobs, vertices)) return false;
 
-    for (Types::U32 instance = 0; instance < instances; ++instance) Assemble(setup, vertices, slots, instance * unique, triangles);
+    for (Types::U32 instance = 0; instance < instances; ++instance) Assemble(setup, vertices, slots, static_cast<std::size_t>(instance) * unique, triangles);
 
     if (!setup.alwaysFront && (setup.cullFront || setup.cullBack))
     {
@@ -3999,7 +4023,7 @@ static bool PrepareVertexDispatch(const GpuExec::Context& context, const GpuMemo
     work.jobs = &jobs;
     work.inputs = inputCount;
     work.values = inputs.data();
-    work.bands = std::max(GpuBands::Count(), 1u);
+    work.bands = GpuMemory::IsRecording() ? 1u : std::max(GpuBands::Count(), 1u);
     work.failed.store(false);
     work.outOfBounds.store(0u);
 
@@ -4374,7 +4398,14 @@ bool GpuDraw::Dispatch(GpuExec::Context& context, const GpuMemory::Space& space,
 
     const Types::U32 range = regs[GpuRegs::SP_CS_NDRANGE_0];
     const Types::U32 local[3] = { ((range >> 2) & 0x3FFu) + 1u, ((range >> 12) & 0x3FFu) + 1u, ((range >> 22) & 0x3FFu) + 1u };
-    const Types::U32 threads = local[0] * local[1] * local[2];
+    const Types::U64 threadCount = static_cast<Types::U64>(local[0]) * local[1] * local[2];
+
+    if (threadCount == 0ull || threadCount > MAX_WORKGROUP_THREADS)
+    {
+        return FailDispatch(dispatch, "compute workgroup size exceeds limit", range);
+    }
+
+    const Types::U32 threads = static_cast<Types::U32>(threadCount);
     const Types::U32 waves = (threads + Ir3::MAX_LANES - 1u) / Ir3::MAX_LANES;
     const Types::U32 identifiers = regs[GpuRegs::SP_CS_WIE_CNTL_0];
     const Types::U32 workgroupRegid = identifiers & 0xFFu;
@@ -4424,11 +4455,26 @@ bool GpuDraw::Dispatch(GpuExec::Context& context, const GpuMemory::Space& space,
         }
     }
 
+    const Types::U64 scratchBytes = static_cast<Types::U64>(privateBytes) * Ir3::MAX_LANES * waves;
+
+    if (scratchBytes > MAX_COMPUTE_SCRATCH_BYTES)
+    {
+        return FailDispatch(dispatch, "compute scratch exceeds limit", privateBytes);
+    }
+
+    if (dispatch.groups[0] > MAX_CPU_COMPUTE_GROUPS || dispatch.groups[1] > MAX_CPU_COMPUTE_GROUPS ||
+        dispatch.groups[2] > MAX_CPU_COMPUTE_GROUPS ||
+        static_cast<Types::U64>(dispatch.groups[0]) * dispatch.groups[1] > MAX_CPU_COMPUTE_GROUPS ||
+        static_cast<Types::U64>(dispatch.groups[0]) * dispatch.groups[1] * dispatch.groups[2] > MAX_CPU_COMPUTE_GROUPS)
+    {
+        return FailDispatch(dispatch, "compute dispatch grid exceeds limit", dispatch.groups[0]);
+    }
+
     GpuMetal::Flush();
 
     Ir3::Environment environment = MakeEnvironment(consts, scope, regs[GpuRegs::SP_CS_BOOLEAN_CF_MASK]);
     std::vector<Types::U8> shared(sharedBytes, 0u);
-    std::vector<Types::U8> scratch(static_cast<std::size_t>(privateBytes) * Ir3::MAX_LANES * waves, 0u);
+    std::vector<Types::U8> scratch(static_cast<std::size_t>(scratchBytes), 0u);
     static std::vector<Ir3::Group> groups;
     std::vector<bool> finished(waves);
     bool preambleDone = false;

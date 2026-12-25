@@ -5,13 +5,18 @@
 #include "Mmio.hpp"
 #include "SocMap.hpp"
 
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
+
+static std::shared_mutex stateMutex;
 static Types::U32 registerFile[KgslSmmu::REGISTER_WORDS];
 
 static bool registered;
 
-static Types::U64 translationsResolved;
-static Types::U64 translationsFaulted;
-static Types::U64 translationsUnattached;
+static std::atomic<Types::U64> translationsResolved{0u};
+static std::atomic<Types::U64> translationsFaulted{0u};
+static std::atomic<Types::U64> translationsUnattached{0u};
 
 static constexpr Types::U32 ID0_VALUE = Smmu::ID0_S1TS | Smmu::ID0_S2TS | Smmu::ID0_NTS | Smmu::ID0_SMS |
                                         Smmu::ID0_ATOSNS | Smmu::ID0_PTFS_NO_AARCH32 | Smmu::ID0_CTTW |
@@ -107,6 +112,8 @@ static Types::U64 RegisterRead(void* context, Types::U64 offset, Types::AccessSi
     const Types::U64 aligned = offset & ~3ull;
     const Types::U64 shift = (offset & 3ull) * 8ull;
 
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
+
     Types::U64 value = static_cast<Types::U64>(ComposedWord(aligned));
 
     if (shift + width * 8ull > 32ull && aligned + 4ull < SocMap::KGSL_SMMU_SIZE)
@@ -128,6 +135,8 @@ static void RegisterWrite(void* context, Types::U64 offset, Types::U64 value, Ty
 
         return;
     }
+
+    std::unique_lock<std::shared_mutex> lock(stateMutex);
 
     Types::U64 remaining = width;
     Types::U64 cursor = offset;
@@ -175,11 +184,13 @@ static Types::U64 BankDoubleWord(Types::U32 bank, Types::U64 inPage)
 
 static void ResetState()
 {
+    std::unique_lock<std::shared_mutex> lock(stateMutex);
+
     for (Types::U64 index = 0; index < KgslSmmu::REGISTER_WORDS; ++index) registerFile[index] = 0;
 
-    translationsResolved = 0;
-    translationsFaulted = 0;
-    translationsUnattached = 0;
+    translationsResolved.store(0u);
+    translationsFaulted.store(0u);
+    translationsUnattached.store(0u);
 }
 
 Types::Status KgslSmmu::RegisterAll()
@@ -242,17 +253,22 @@ bool KgslSmmu::RegionExtent(Types::U32 index, Types::GuestPhys& base, Types::U64
     return true;
 }
 
+static bool ClientPortEnabledLocked()
+{
+    return (registerFile[Smmu::GR0_sCR0 / 4ull] & 1u) == 0u;
+}
+
 bool KgslSmmu::ClientPortEnabled()
 {
     if (!registered) return false;
 
-    return (registerFile[Smmu::GR0_sCR0 / 4ull] & 1u) == 0u;
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
+
+    return ClientPortEnabledLocked();
 }
 
-Types::U32 KgslSmmu::FindContextBank(Types::U32 streamId)
+static Types::U32 FindContextBankLocked(Types::U32 streamId)
 {
-    if (!registered) return Smmu::INVALID_BANK;
-
     for (Types::U32 group = 0; group < Smmu::STREAM_MAP_GROUPS; ++group)
     {
         const Types::U32 smr = registerFile[(Smmu::GR0_SMR_BASE + group * 4ull) / 4ull];
@@ -278,67 +294,59 @@ Types::U32 KgslSmmu::FindContextBank(Types::U32 streamId)
     return Smmu::INVALID_BANK;
 }
 
+Types::U32 KgslSmmu::FindContextBank(Types::U32 streamId)
+{
+    if (!registered) return Smmu::INVALID_BANK;
+
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
+
+    return FindContextBankLocked(streamId);
+}
+
+static Types::U32 BankWordLocked(Types::U32 bank, Types::U64 inPage)
+{
+    return BankWord(bank, inPage);
+}
+
+static Types::U64 BankDoubleWordLocked(Types::U32 bank, Types::U64 inPage)
+{
+    return BankDoubleWord(bank, inPage);
+}
+
 Types::U64 KgslSmmu::ContextBankTtbr0(Types::U32 bank)
 {
     if (!registered || bank >= KgslSmmu::CONTEXT_BANK_COUNT) return 0ull;
 
-    return BankDoubleWord(bank, Smmu::CB_TTBR0);
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
+
+    return BankDoubleWordLocked(bank, Smmu::CB_TTBR0);
 }
 
 Types::U64 KgslSmmu::ContextBankTtbr1(Types::U32 bank)
 {
     if (!registered || bank >= KgslSmmu::CONTEXT_BANK_COUNT) return 0ull;
 
-    return BankDoubleWord(bank, Smmu::CB_TTBR1);
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
+
+    return BankDoubleWordLocked(bank, Smmu::CB_TTBR1);
 }
 
 Types::U32 KgslSmmu::ContextBankTcr(Types::U32 bank)
 {
     if (!registered || bank >= KgslSmmu::CONTEXT_BANK_COUNT) return 0u;
 
-    return BankWord(bank, Smmu::CB_TCR);
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
+
+    return BankWordLocked(bank, Smmu::CB_TCR);
 }
 
 Types::U32 KgslSmmu::ContextBankSctlr(Types::U32 bank)
 {
     if (!registered || bank >= KgslSmmu::CONTEXT_BANK_COUNT) return 0u;
 
-    return BankWord(bank, Smmu::CB_SCTLR);
-}
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
 
-static Smmu::Mapping TranslateBank(Types::U32 bank, Types::U64 iova, Types::GuestPhys& physical)
-{
-    physical = 0;
-
-    if (bank >= KgslSmmu::CONTEXT_BANK_COUNT) return Smmu::Mapping::NotAttached;
-
-    if ((BankWord(bank, Smmu::CB_SCTLR) & Smmu::SCTLR_M) == 0u)
-    {
-        ++translationsUnattached;
-
-        return Smmu::Mapping::NotAttached;
-    }
-
-    const Types::U32 tcr = BankWord(bank, Smmu::CB_TCR);
-    const bool upper = iova >= KgslSmmu::SPLIT_TABLE_BASE;
-
-    const Types::U64 ttbr = upper ? BankDoubleWord(bank, Smmu::CB_TTBR1) : BankDoubleWord(bank, Smmu::CB_TTBR0);
-    const Types::U32 sizeField = upper ? ((tcr >> KgslSmmu::TCR_T1SZ_SHIFT) & Smmu::TCR_T0SZ_FIELD)
-                                       : (tcr & Smmu::TCR_T0SZ_FIELD);
-
-    if ((ttbr & KgslSmmu::TTBR_ADDRESS_MASK) == 0ull)
-    {
-        ++translationsUnattached;
-
-        return Smmu::Mapping::NotAttached;
-    }
-
-    const Smmu::Mapping result = Smmu::WalkTable(ttbr, sizeField, iova, physical);
-
-    if (result == Smmu::Mapping::Translated) ++translationsResolved;
-    else ++translationsFaulted;
-
-    return result;
+    return BankWordLocked(bank, Smmu::CB_SCTLR);
 }
 
 Smmu::Mapping KgslSmmu::TranslateStream(Types::U32 streamId, Types::U64 iova, Types::GuestPhys& physical)
@@ -346,18 +354,52 @@ Smmu::Mapping KgslSmmu::TranslateStream(Types::U32 streamId, Types::U64 iova, Ty
     physical = 0;
 
     if (!registered) return Smmu::Mapping::NotAttached;
-    if (!KgslSmmu::ClientPortEnabled()) return Smmu::Mapping::NotAttached;
 
-    const Types::U32 bank = KgslSmmu::FindContextBank(streamId);
+    Types::U64 ttbr = 0ull;
+    Types::U32 sizeField = 0u;
 
-    if (bank == Smmu::INVALID_BANK)
     {
-        ++translationsUnattached;
+        std::shared_lock<std::shared_mutex> lock(stateMutex);
+
+        if (!ClientPortEnabledLocked()) return Smmu::Mapping::NotAttached;
+
+        const Types::U32 bank = FindContextBankLocked(streamId);
+
+        if (bank == Smmu::INVALID_BANK || bank >= KgslSmmu::CONTEXT_BANK_COUNT)
+        {
+            translationsUnattached.fetch_add(1u);
+
+            return Smmu::Mapping::NotAttached;
+        }
+
+        if ((BankWordLocked(bank, Smmu::CB_SCTLR) & Smmu::SCTLR_M) == 0u)
+        {
+            translationsUnattached.fetch_add(1u);
+
+            return Smmu::Mapping::NotAttached;
+        }
+
+        const Types::U32 tcr = BankWordLocked(bank, Smmu::CB_TCR);
+        const bool upper = iova >= KgslSmmu::SPLIT_TABLE_BASE;
+
+        ttbr = upper ? BankDoubleWordLocked(bank, Smmu::CB_TTBR1) : BankDoubleWordLocked(bank, Smmu::CB_TTBR0);
+        sizeField = upper ? ((tcr >> KgslSmmu::TCR_T1SZ_SHIFT) & Smmu::TCR_T0SZ_FIELD)
+                          : (tcr & Smmu::TCR_T0SZ_FIELD);
+    }
+
+    if ((ttbr & KgslSmmu::TTBR_ADDRESS_MASK) == 0ull)
+    {
+        translationsUnattached.fetch_add(1u);
 
         return Smmu::Mapping::NotAttached;
     }
 
-    return TranslateBank(bank, iova, physical);
+    const Smmu::Mapping result = Smmu::WalkTable(ttbr, sizeField, iova, physical);
+
+    if (result == Smmu::Mapping::Translated) translationsResolved.fetch_add(1u);
+    else translationsFaulted.fetch_add(1u);
+
+    return result;
 }
 
 Smmu::Mapping KgslSmmu::TranslatePageTable(Types::U64 ttbr0, Types::U64 iova, Types::GuestPhys& physical)
@@ -373,59 +415,67 @@ Smmu::Mapping KgslSmmu::TranslatePageTable(Types::U64 ttbr0, Types::U64 iova, Ty
 
     if ((ttbr0 & KgslSmmu::TTBR_ADDRESS_MASK) == 0ull)
     {
-        ++translationsUnattached;
+        translationsUnattached.fetch_add(1u);
 
         return Smmu::Mapping::NotAttached;
     }
 
     Types::U32 sizeField = KgslSmmu::DEFAULT_T0SZ;
 
-    const Types::U32 bank = KgslSmmu::FindContextBank(KgslSmmu::STREAM_GFX3D_USER);
-
-    if (bank != Smmu::INVALID_BANK)
     {
-        const Types::U32 programmed = BankWord(bank, Smmu::CB_TCR) & Smmu::TCR_T0SZ_FIELD;
+        std::shared_lock<std::shared_mutex> lock(stateMutex);
 
-        if (programmed != 0u) sizeField = programmed;
+        const Types::U32 bank = FindContextBankLocked(KgslSmmu::STREAM_GFX3D_USER);
+
+        if (bank != Smmu::INVALID_BANK)
+        {
+            const Types::U32 programmed = BankWordLocked(bank, Smmu::CB_TCR) & Smmu::TCR_T0SZ_FIELD;
+
+            if (programmed != 0u) sizeField = programmed;
+        }
     }
 
     const Smmu::Mapping result = Smmu::WalkTable(ttbr0, sizeField, iova, physical);
 
-    if (result == Smmu::Mapping::Translated) ++translationsResolved;
-    else ++translationsFaulted;
+    if (result == Smmu::Mapping::Translated) translationsResolved.fetch_add(1u);
+    else translationsFaulted.fetch_add(1u);
 
     return result;
 }
 
 Types::U64 KgslSmmu::TranslationsResolved()
 {
-    return translationsResolved;
+    return translationsResolved.load();
 }
 
 Types::U64 KgslSmmu::TranslationsFaulted()
 {
-    return translationsFaulted;
+    return translationsFaulted.load();
 }
 
 Types::U64 KgslSmmu::TranslationsUnattached()
 {
-    return translationsUnattached;
+    return translationsUnattached.load();
 }
 
 void KgslSmmu::SaveState(KgslSmmu::SavedState& saved)
 {
-    saved.translationsResolved = translationsResolved;
-    saved.translationsFaulted = translationsFaulted;
-    saved.translationsUnattached = translationsUnattached;
+    saved.translationsResolved = translationsResolved.load();
+    saved.translationsFaulted = translationsFaulted.load();
+    saved.translationsUnattached = translationsUnattached.load();
+
+    std::shared_lock<std::shared_mutex> lock(stateMutex);
 
     for (Types::U64 index = 0; index < KgslSmmu::REGISTER_WORDS; ++index) saved.registerFile[index] = registerFile[index];
 }
 
 bool KgslSmmu::RestoreState(const KgslSmmu::SavedState& saved)
 {
-    translationsResolved = saved.translationsResolved;
-    translationsFaulted = saved.translationsFaulted;
-    translationsUnattached = saved.translationsUnattached;
+    std::unique_lock<std::shared_mutex> lock(stateMutex);
+
+    translationsResolved.store(saved.translationsResolved);
+    translationsFaulted.store(saved.translationsFaulted);
+    translationsUnattached.store(saved.translationsUnattached);
 
     for (Types::U64 index = 0; index < KgslSmmu::REGISTER_WORDS; ++index) registerFile[index] = saved.registerFile[index];
 

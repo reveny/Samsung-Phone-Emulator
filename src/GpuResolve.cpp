@@ -5,10 +5,13 @@
 #include "GpuRegs.hpp"
 #include "GpuSurface.hpp"
 #include "Log.hpp"
+#include "Surface.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <vector>
+
+static constexpr Types::U64 MAX_RESOLVE_STAGING_BYTES = 256ull * 1024ull * 1024ull;
 
 static GpuResolve::Counters counters;
 static Types::U32 unsupportedLog;
@@ -28,7 +31,8 @@ static void Unsupported(const GpuResolve::Operation& operation, const char* why)
 
 static bool DepthFormat(Types::U32 format)
 {
-    return format == GpuRegs::FMT6_Z24_UNORM_S8_UINT || format == GpuRegs::FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+    return format == GpuRegs::FMT6_Z24_UNORM_S8_UINT || format == GpuRegs::FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 ||
+           format == Surface::FMT6_Z24_UINT_S8_UINT;
 }
 
 GpuResolve::Operation GpuResolve::Decode(const GpuExec::Context& context)
@@ -141,26 +145,67 @@ static bool GmemRect(const GpuResolve::Operation& operation, Types::U32& x, Type
 
 static Types::U32 ByteMask(const GpuResolve::Operation& operation, Types::U32 bytes)
 {
+    const Types::U32 fullMask = bytes >= 32u ? ~0u : (1u << bytes) - 1u;
+
     if (DepthLike(operation))
     {
-        Types::U32 mask = 0u;
+        if (DepthFormat(operation.format))
+        {
+            Types::U32 mask = 0u;
 
-        if ((operation.clearMask & 1u) != 0u) mask |= 0x7u;
-        if ((operation.clearMask & 2u) != 0u) mask |= 0x8u;
+            if ((operation.clearMask & 1u) != 0u) mask |= 0x7u;
+            if ((operation.clearMask & 2u) != 0u) mask |= 0x8u;
 
-        return mask & ((1u << bytes) - 1u);
+            return mask & fullMask;
+        }
+
+        return (operation.clearMask & 1u) != 0u ? fullMask : 0u;
     }
 
-    return operation.clearMask & ((1u << bytes) - 1u);
+    if (operation.clearMask == 0u) return 0u;
+
+    Types::U32 bits[4] = {};
+    Types::U32 numeric = 0u;
+    const Types::U32 components = Surface::ComponentCount(operation.format);
+
+    if (components != 0u && Surface::ComponentLayout(operation.format, bits, numeric))
+    {
+        Types::U32 mask = 0u;
+        Types::U32 bitOffset = 0u;
+
+        for (Types::U32 component = 0u; component < components && component < 4u; ++component)
+        {
+            const Types::U32 width = bits[component];
+
+            if (width != 0u && ((operation.clearMask >> component) & 1u) != 0u)
+            {
+                const Types::U32 firstByte = bitOffset / 8u;
+                const Types::U32 lastByte = (bitOffset + width - 1u) / 8u;
+
+                for (Types::U32 byte = firstByte; byte <= lastByte && byte < bytes; ++byte) mask |= 1u << byte;
+            }
+
+            bitOffset += width;
+        }
+
+        if (operation.format == Surface::FMT6_A8_UNORM && ((operation.clearMask >> 3u) & 1u) != 0u) mask |= 1u;
+
+        return mask & fullMask;
+    }
+
+    return operation.clearMask & fullMask;
 }
 
 static bool ClearView(const GpuMemory::Space& space, const GpuResolve::Operation& operation, Surface::View& view, Types::U32 x,
                       Types::U32 y, Types::U32 width, Types::U32 height)
 {
     const Types::U32 bytes = view.bytesPerPixel;
+    Types::U8 packed[16];
+
+    if (bytes == 0u || bytes > sizeof(packed)) return false;
+
     const Types::U32 fullMask = (1u << bytes) - 1u;
     const Types::U32 mask = ByteMask(operation, bytes);
-    Types::U8 packed[16];
 
     std::memcpy(packed, operation.clear, sizeof(packed));
 
@@ -219,6 +264,8 @@ static bool Load(const GpuMemory::Space& space, const GpuResolve::Operation& ope
 
         GpuMetal::Flush();
     }
+    if (samples == 0u || static_cast<Types::U64>(width) * height * bytes * samples > MAX_RESOLVE_STAGING_BYTES) return false;
+
     std::vector<Types::U8> source(static_cast<std::size_t>(width) * height * bytes);
     std::vector<Types::U8> expanded(source.size() * samples);
 
@@ -259,6 +306,9 @@ static bool Store(const GpuMemory::Space& space, const GpuResolve::Operation& op
 
         GpuMetal::Flush();
     }
+
+    if (samples == 0u || static_cast<Types::U64>(width) * height * bytes * samples > MAX_RESOLVE_STAGING_BYTES) return false;
+
     std::vector<Types::U8> source(static_cast<std::size_t>(width) * height * bytes * samples);
     std::vector<Types::U8> reduced(static_cast<std::size_t>(width) * height * bytes);
 

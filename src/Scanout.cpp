@@ -1506,16 +1506,32 @@ std::string Scanout::DumpLayer(const Mdss::Layer& layer, const std::string& pref
         return text + line;
     }
 
+    static constexpr Types::U64 MAX_DUMP_BYTES = 256ull * 1024ull * 1024ull;
+
     if ((layer.format >> Scanout::FORMAT_FETCH_SHIFT) != Scanout::FETCH_UBWC)
     {
-        const Types::U64 length = static_cast<Types::U64>(layer.srcY + layer.srcHeight) * layer.colorPitch;
+        const Types::U64 totalRows = static_cast<Types::U64>(layer.srcY) + layer.srcHeight;
+
+        if (layer.colorPitch == 0u || totalRows > MAX_DUMP_BYTES / layer.colorPitch) return text + "linear oversized";
+
+        const Types::U64 length = totalRows * layer.colorPitch;
 
         return text + "linear " + DumpPlane("color", layer.colorAddress, length, prefix + "-color.bin");
+    }
+
+    if (layer.srcWidth > Scanout::MAX_WIDTH || layer.srcHeight > Scanout::MAX_HEIGHT ||
+        static_cast<Types::U64>(layer.srcWidth) * layer.srcHeight > Scanout::MAX_TRANSFORM_PIXELS)
+    {
+        return text + "ubwc oversized";
     }
 
     const Surface::Desc desc = UbwcDesc(layer);
     const Types::U64 rows = (static_cast<Types::U64>(desc.height) + Scanout::UBWC_CAPTURE_ROW_ALIGNMENT - 1u) /
                             Scanout::UBWC_CAPTURE_ROW_ALIGNMENT * Scanout::UBWC_CAPTURE_ROW_ALIGNMENT;
+
+    if (layer.colorPitch != 0u && rows > MAX_DUMP_BYTES / layer.colorPitch) return text + "ubwc oversized";
+
+    const Types::U64 colorBytes = rows * layer.colorPitch;
     Surface::FlagPlane plane = {};
     Scanout::LayerReport layerReport = {};
     FetchContext fetch = { &layerReport, nullptr };
@@ -1523,22 +1539,40 @@ std::string Scanout::DumpLayer(const Mdss::Layer& layer, const std::string& pref
     const Types::Status opened = OpenUbwc(layer, fetch, view);
 
     Surface::ExpectedFlagPlane(desc, plane);
+
+    if (plane.allocationBytes > MAX_DUMP_BYTES) return text + "ubwc oversized";
+
+    const Types::U64 rowBytes = static_cast<Types::U64>(layer.srcWidth) * described.bytesPerPixel;
+
+    if (layer.srcHeight != 0u && rowBytes > MAX_DUMP_BYTES / layer.srcHeight) return text + "ubwc oversized";
+
     std::snprintf(line, sizeof(line), "ubwc open=%s flags=%s foreign_at=0x%llx foreign_value=0x%02x nonzero_data_at=0x%llx hbb=%u ",
                   Types::StatusName(opened), FlagStateName(view.flags), static_cast<unsigned long long>(view.foreignFlagOffset),
                   view.foreignFlagValue, static_cast<unsigned long long>(view.nonZeroDataOffset), desc.bank.highestBankBit);
     text += line;
-    text += DumpPlane("color", layer.colorAddress, rows * layer.colorPitch, prefix + "-color.bin") + " ";
+    text += DumpPlane("color", layer.colorAddress, colorBytes, prefix + "-color.bin") + " ";
     text += DumpPlane("flags", plane.address, plane.allocationBytes, prefix + "-flags.bin") + " ";
 
-    const Types::U64 rowBytes = static_cast<Types::U64>(layer.srcWidth) * described.bytesPerPixel;
     std::vector<Types::U8> pixels(rowBytes * layer.srcHeight);
     Types::U64 lit = 0;
     const Types::Status decoded = Types::IsOk(opened) ?
         Surface::ReadPixels(view, layer.srcX, layer.srcY, layer.srcWidth, layer.srcHeight, pixels.data(), rowBytes) : opened;
+    const Types::U32 channels = described.bytesPerPixel < 3u ? described.bytesPerPixel : 3u;
 
     for (Types::U64 offset = 0; offset + described.bytesPerPixel <= pixels.size(); offset += described.bytesPerPixel)
     {
-        if (pixels[offset] != 0u || pixels[offset + 1u] != 0u || pixels[offset + 2u] != 0u) ++lit;
+        bool nonzero = false;
+
+        for (Types::U32 ch = 0u; ch < channels; ++ch)
+        {
+            if (pixels[offset + ch] != 0u)
+            {
+                nonzero = true;
+                break;
+            }
+        }
+
+        if (nonzero) ++lit;
     }
 
     std::snprintf(line, sizeof(line), "decode=%s lit_pixels=%llu/%llu", Types::StatusName(decoded), static_cast<unsigned long long>(lit),

@@ -47,6 +47,8 @@ static std::vector<GpuMemory::HostRegion> hostRegions;
 static Types::U64 regionSerial;
 static Types::U64 regionGeneration;
 
+static std::mutex recordMutex;
+static std::atomic<bool> recordingActive{false};
 static std::FILE* recordStream;
 static std::vector<Types::U8> recordBytes;
 static std::vector<RecordedPage> recordPages;
@@ -112,7 +114,12 @@ static Types::U8* LivePage(void* opaque, Types::U64 page, bool write)
 
     ++livePagesResolved;
 
-    if (recordStream != nullptr && recordSeen.insert(page).second) Remember(page, host);
+    if (recordingActive.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::mutex> lock(recordMutex);
+
+        if (recordStream != nullptr && recordSeen.insert(page).second) Remember(page, host);
+    }
 
     slot.page = page;
     slot.host = host;
@@ -276,9 +283,13 @@ void GpuMemory::BeginLive(Types::U64 pageTable)
     livePageTable = pageTable;
     liveActive = true;
 
-    recordBytes.clear();
-    recordPages.clear();
-    recordSeen.clear();
+    {
+        std::lock_guard<std::mutex> lock(recordMutex);
+
+        recordBytes.clear();
+        recordPages.clear();
+        recordSeen.clear();
+    }
 }
 
 GpuMemory::Space GpuMemory::LiveSpace()
@@ -296,6 +307,8 @@ void GpuMemory::EndLive()
     livePageTable = 0;
 
     ++cacheGeneration;
+
+    std::lock_guard<std::mutex> lock(recordMutex);
 
     recordBytes.clear();
     recordPages.clear();
@@ -327,9 +340,20 @@ static void WriteAddress(Types::U32 type, Types::U64 iova, Types::U32 length)
     WriteSection(type, words, sizeof(words));
 }
 
+static void CloseRecordingLocked()
+{
+    if (recordStream == nullptr) return;
+
+    std::fclose(recordStream);
+    recordStream = nullptr;
+    recordingActive.store(false, std::memory_order_release);
+}
+
 bool GpuMemory::OpenRecording(const char* path)
 {
-    GpuMemory::CloseRecording();
+    std::lock_guard<std::mutex> lock(recordMutex);
+
+    CloseRecordingLocked();
 
     if (path == nullptr || path[0] == '\0') return false;
 
@@ -344,6 +368,7 @@ bool GpuMemory::OpenRecording(const char* path)
 
     WriteSection(RD_CHIP_ID, &CHIP_ID, sizeof(CHIP_ID));
     std::fflush(recordStream);
+    recordingActive.store(true, std::memory_order_release);
 
     LOG_INFO(Log::Category::Device, "gpu: recording every page each submission touches into %s", path);
 
@@ -361,19 +386,20 @@ bool GpuMemory::OpenRecordingFromEnvironment()
 
 void GpuMemory::CloseRecording()
 {
-    if (recordStream == nullptr) return;
+    std::lock_guard<std::mutex> lock(recordMutex);
 
-    std::fclose(recordStream);
-    recordStream = nullptr;
+    CloseRecordingLocked();
 }
 
 bool GpuMemory::IsRecording()
 {
-    return recordStream != nullptr;
+    return recordingActive.load(std::memory_order_acquire);
 }
 
 void GpuMemory::RecordSubmission(const char* text)
 {
+    std::lock_guard<std::mutex> lock(recordMutex);
+
     if (recordStream == nullptr) return;
 
     WriteSection(RD_CMD, text, static_cast<Types::U32>(std::strlen(text)) + 1u);
@@ -389,6 +415,8 @@ void GpuMemory::RecordSubmission(const char* text)
 
 void GpuMemory::RecordStream(Types::U64 ibIova, Types::U32 ibDwords)
 {
+    std::lock_guard<std::mutex> lock(recordMutex);
+
     if (recordStream == nullptr) return;
 
     WriteAddress(RD_CMDSTREAM_ADDR, ibIova, ibDwords);
@@ -397,5 +425,7 @@ void GpuMemory::RecordStream(Types::U64 ibIova, Types::U32 ibDwords)
 
 Types::U64 GpuMemory::RecordedPages()
 {
+    std::lock_guard<std::mutex> lock(recordMutex);
+
     return recordedPages;
 }
