@@ -1503,7 +1503,7 @@ static bool LoadSpss(Snapshot::Reader& reader)
 
     if (!Spss::RestoreState(state))
     {
-        SetError("the secure processor refused the saved state, its latched interrupt disagrees with the restored line");
+        SetError("the secure processor refused the saved state, its interrupt state or SPU mailbox is invalid");
         return false;
     }
 
@@ -2161,9 +2161,9 @@ static bool LoadRkp(Snapshot::Reader& reader)
 
     if (!state) return false;
 
-    const bool ok = reader.ReadBytes(state, sizeof(Rkp::SavedState));
+    bool ok = reader.ReadBytes(state, sizeof(Rkp::SavedState));
 
-    if (ok) Rkp::RestoreState(*state);
+    if (ok) ok = Rkp::RestoreState(*state);
 
     std::free(state);
 
@@ -2191,9 +2191,9 @@ static bool LoadKdp(Snapshot::Reader& reader)
 
     if (!state) return false;
 
-    const bool ok = reader.ReadBytes(state, sizeof(Kdp::SavedState));
+    bool ok = reader.ReadBytes(state, sizeof(Kdp::SavedState));
 
-    if (ok) Kdp::RestoreState(*state);
+    if (ok) ok = Kdp::RestoreState(*state);
 
     std::free(state);
 

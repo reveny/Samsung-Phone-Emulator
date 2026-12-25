@@ -30,14 +30,68 @@ void Kdp::SaveState(Kdp::SavedState& destination)
     destination.initialized = gInitialized;
 }
 
-void Kdp::RestoreState(const Kdp::SavedState& source)
+bool Kdp::RestoreState(const Kdp::SavedState& source)
 {
+    if (source.initialized)
+    {
+        const Kdp::Layout& layout = source.layout;
+
+        if (layout.credentialBytes < 64 || layout.credentialBytes > 4096 || layout.securityBytes < 8 || layout.securityBytes > 4096 ||
+            ((layout.credentialBytes | layout.securityBytes) & 3) != 0 || layout.readOnlyEnd <= layout.readOnlyStart ||
+            (layout.initialPageDirectory & 4095) != 0)
+        {
+            return false;
+        }
+
+        for (Types::U32 index = 1; index <= 9; ++index)
+        {
+            const Types::U32 width = index == 5 || index == 6 || index == 7 || index == 8 ? 8 : 4;
+
+            if (layout.offsets[index] > layout.credentialBytes - width) return false;
+        }
+
+        if (source.credentialSlotSize != 0 || source.securitySlotSize != 0)
+        {
+            if (source.credentialSlotSize < layout.credentialBytes || source.credentialSlotSize > 4096 ||
+                source.securitySlotSize < layout.securityBytes || source.securitySlotSize > 4096 ||
+                ((source.credentialSlotSize | source.securitySlotSize) & 7) != 0)
+            {
+                return false;
+            }
+        }
+
+        const Kdp::NamespaceLayout& ns = source.namespaceLayout;
+
+        if (ns.objectSize != 0)
+        {
+            if (ns.objectSize < 32 || ns.objectSize > 4096 || ns.slotSize < ns.objectSize || ns.slotSize > 4096 ||
+                ns.backPointerOffset > ns.objectSize - 8 || ns.superblockOffset > ns.objectSize - 8 ||
+                ns.flagsOffset > ns.objectSize - 4 || ns.userNamespaceOffset > ns.objectSize - 8 ||
+                ns.dataOffset > ns.objectSize - 8)
+            {
+                return false;
+            }
+        }
+    }
+    else if (source.credentialSlotSize != 0 || source.securitySlotSize != 0 || source.namespaceLayout.objectSize != 0)
+    {
+        return false;
+    }
+
+    for (const SlabPage& page : source.slabPages)
+    {
+        if (page.type > 3 || (page.address & 4095) != 0) return false;
+        if (!source.initialized && page.type != 0) return false;
+    }
+
     gLayout = source.layout;
     gNamespaceLayout = source.namespaceLayout;
     std::memcpy(gSlabPages, source.slabPages, sizeof(gSlabPages));
     gCredentialSlotSize = source.credentialSlotSize;
     gSecuritySlotSize = source.securitySlotSize;
     gInitialized = source.initialized;
+
+    return true;
 }
 
 void Kdp::Reset()
@@ -310,9 +364,9 @@ bool Kdp::Service(CpuState::Core& core)
         if (core.x[1] == 8)
         {
             Types::U64 physical = 0;
-            ok = gInitialized && Resolve(core, core.x[2], 4096, physical) && Rkp::SetPageWritable(core, core.x[2], true);
-            SlabPage* page = ok ? FindSlab(physical) : nullptr;
-            if (page) *page = {};
+            SlabPage* page = (gInitialized && Resolve(core, core.x[2], 4096, physical)) ? FindSlab(physical) : nullptr;
+            ok = page != nullptr && Rkp::SetPageWritable(core, core.x[2], true);
+            if (ok) *page = {};
         }
         core.x[0] = ok ? 0 : static_cast<Types::U64>(-22LL);
         return true;

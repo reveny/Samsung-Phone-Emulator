@@ -877,8 +877,9 @@ bool BigNum::GeneratePrime(BigNum::Number& prime, Types::U32 bits, Types::U64 pu
 
             if (publicExponent > 1)
             {
-                const Types::U64 shifted = (exponentResidue + delta % publicExponent) % publicExponent;
-                const Types::U64 lessOne = (shifted + publicExponent - 1) % publicExponent;
+                const __uint128_t exp = publicExponent;
+                const Types::U64 shifted = static_cast<Types::U64>((static_cast<__uint128_t>(exponentResidue) + delta % publicExponent) % exp);
+                const Types::U64 lessOne = static_cast<Types::U64>((static_cast<__uint128_t>(shifted) + (exp - 1u)) % exp);
 
                 if (BigNum::GcdU64(lessOne, publicExponent) != 1) continue;
             }

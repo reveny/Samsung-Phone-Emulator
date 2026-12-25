@@ -300,7 +300,11 @@ bool Spu::KeymasterCall(const Types::U8* request, Types::U32 requestLength, Type
     ++gKeymasterCalls;
 
     if (gMailbox == 0) return SpKeymaster::Serve(request, requestLength, response, capacity, used);
-    if (requestLength + Spu::MAILBOX_HEADER_BYTES > gMailboxBytes) return false;
+    if (gMailboxBytes < Spu::MAILBOX_HEADER_BYTES || gMailboxBytes > Spu::MAX_MAILBOX_BYTES) return false;
+
+    const Types::U32 room = gMailboxBytes - Spu::MAILBOX_HEADER_BYTES;
+
+    if (requestLength > room) return false;
 
     Types::U8 header[Spu::MAILBOX_HEADER_BYTES];
 
@@ -316,9 +320,8 @@ bool Spu::KeymasterCall(const Types::U8* request, Types::U32 requestLength, Type
 
     if (inbound != requestLength) return false;
 
-    const Types::U32 room = gMailboxBytes - Spu::MAILBOX_HEADER_BYTES;
-
     if (!SpKeymaster::Serve(gMailboxCopy + Spu::MAILBOX_HEADER_BYTES, inbound, reply, room, replyLength)) return false;
+    if (replyLength > room) return false;
 
     Store32(header, replyLength);
 
@@ -376,8 +379,19 @@ void Spu::SaveState(Spu::SavedState& state)
     std::memcpy(state.preshared, gPreshared, sizeof(gPreshared));
 }
 
-void Spu::RestoreState(const Spu::SavedState& state)
+bool Spu::RestoreState(const Spu::SavedState& state)
 {
+    if (state.mailbox == 0)
+    {
+        if (state.mailboxBytes != 0) return false;
+    }
+    else
+    {
+        if (state.mailboxBytes < Spu::MAILBOX_HEADER_BYTES || state.mailboxBytes > Spu::MAX_MAILBOX_BYTES) return false;
+    }
+
+    SpKeymaster::Reset();
+
     gMailbox = state.mailbox;
     gMailboxBytes = state.mailboxBytes;
     gKeymasterReady = state.keymasterReady != 0;
@@ -389,4 +403,6 @@ void Spu::RestoreState(const Spu::SavedState& state)
     std::memcpy(gPreshared, state.preshared, sizeof(gPreshared));
 
     if (gKeymasterReady) SpKeymaster::SetPresharedSecret(gPreshared);
+
+    return true;
 }

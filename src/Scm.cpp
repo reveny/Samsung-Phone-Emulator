@@ -1682,6 +1682,15 @@ static Types::U32 BlockCipherTransform(KmOperation& operation, const Crypto::Aes
     return produced;
 }
 
+static void CtrIncrementCounter(Types::U8* counter)
+{
+    for (int index = static_cast<int>(AES_BLOCK_BYTES) - 1; index >= 0; --index)
+    {
+        counter[index] = static_cast<Types::U8>(counter[index] + 1u);
+        if (counter[index] != 0) break;
+    }
+}
+
 static Types::U32 TransformBlock(KmOperation& operation, const Crypto::AesKeySchedule& schedule, Types::U8* output)
 {
     {
@@ -1692,7 +1701,7 @@ static Types::U32 TransformBlock(KmOperation& operation, const Crypto::AesKeySch
             Types::U8 keystream[AES_BLOCK_BYTES];
 
             Crypto::AesEncryptBlock(schedule, operation.counter, keystream);
-            Crypto::GcmIncrementCounter(operation.counter);
+            CtrIncrementCounter(operation.counter);
 
             for (Types::U32 index = 0; index < AES_BLOCK_BYTES; ++index)
             {
@@ -1782,7 +1791,7 @@ static Types::U32 CtrFlushTail(KmOperation& operation, const Crypto::AesKeySched
     const Types::U32 tailLength = operation.blockLength;
 
     Crypto::AesEncryptBlock(schedule, operation.counter, keystream);
-    Crypto::GcmIncrementCounter(operation.counter);
+    CtrIncrementCounter(operation.counter);
 
     for (Types::U32 index = 0; index < tailLength; ++index)
     {
@@ -2221,6 +2230,25 @@ static bool RequestBytes(const KmParamSet& request, Types::U32 tag, const Types:
     return false;
 }
 
+static bool RequestBytesAllowEmpty(const KmParamSet& request, Types::U32 tag, const Types::U8*& data, Types::U32& length)
+{
+    const KmParamSet* sets[] = { &request, &gAttestParams };
+
+    for (const KmParamSet* set : sets)
+    {
+        const KmParam* param = ParamsFind(*set, tag);
+
+        if (param == nullptr || !param->hasBytes) continue;
+
+        data = param->bytesLength != 0 ? set->arena + param->bytesOffset : nullptr;
+        length = param->bytesLength;
+
+        return true;
+    }
+
+    return false;
+}
+
 static bool DecodeAsymmetricKey(Types::U32 algorithm, const Types::U8* der, Types::U32 length, AsymmetricKey& key)
 {
     key.algorithm = algorithm;
@@ -2603,6 +2631,15 @@ static Types::U8 KeyUsageFor(Types::U32 algorithm, const KmParamSet& characteris
     return usage;
 }
 
+static Types::I64 MillisToUnixSeconds(Types::I64 millis)
+{
+    Types::I64 seconds = millis / 1000;
+
+    if (millis % 1000 < 0) --seconds;
+
+    return seconds;
+}
+
 static Types::I32 BuildKeyCertificate(const AsymmetricKey& key, const KmParamSet& request, KmOutdata& response,
                                       KmParamSet& characteristics)
 {
@@ -2632,9 +2669,9 @@ static Types::I32 BuildKeyCertificate(const AsymmetricKey& key, const KmParamSet
     }
 
     fields.publicInfo = publicInfo;
-    fields.notBefore = static_cast<Types::I64>(ParamsIntegerOr(request, Scm::KM_TAG_CERTIFICATE_NOT_BEFORE, 0) / 1000);
-    fields.notAfter = static_cast<Types::I64>(
-        ParamsIntegerOr(request, Scm::KM_TAG_CERTIFICATE_NOT_AFTER, Scm::KEYMINT_DEFAULT_NOT_AFTER_SECONDS * 1000) / 1000);
+    fields.notBefore = MillisToUnixSeconds(static_cast<Types::I64>(ParamsIntegerOr(request, Scm::KM_TAG_CERTIFICATE_NOT_BEFORE, 0)));
+    fields.notAfter = MillisToUnixSeconds(static_cast<Types::I64>(
+        ParamsIntegerOr(request, Scm::KM_TAG_CERTIFICATE_NOT_AFTER, Scm::KEYMINT_DEFAULT_NOT_AFTER_SECONDS * 1000)));
     fields.keyUsage = KeyUsageFor(key.algorithm, characteristics);
     fields.issuer = fields.subject;
     fields.issuerLength = fields.subjectLength;
@@ -2644,7 +2681,7 @@ static Types::I32 BuildKeyCertificate(const AsymmetricKey& key, const KmParamSet
     Types::U32 attestKeyLength = 0;
     const bool callerAttestKey = RequestBytes(request, Scm::KM_TAG_SAMSUNG_ATTEST_KEY, attestKey, attestKeyLength) && attestKeyLength != 0;
 
-    if (callerAttestKey && RequestBytes(request, Scm::KM_TAG_ATTESTATION_CHALLENGE, challenge, challengeLength))
+    if (callerAttestKey && RequestBytesAllowEmpty(request, Scm::KM_TAG_ATTESTATION_CHALLENGE, challenge, challengeLength))
     {
         const Types::I32 loaded = LoadCallerAttestKey(request, attestKey, attestKeyLength, gCertificateSigner, fields);
 
@@ -2660,7 +2697,7 @@ static Types::I32 BuildKeyCertificate(const AsymmetricKey& key, const KmParamSet
 
         fields.attestation = gKeyDescription;
     }
-    else if (RequestBytes(request, Scm::KM_TAG_ATTESTATION_CHALLENGE, challenge, challengeLength))
+    else if (RequestBytesAllowEmpty(request, Scm::KM_TAG_ATTESTATION_CHALLENGE, challenge, challengeLength))
     {
         const Types::U8* intermediate = nullptr;
         Types::U32 intermediateLength = 0;
@@ -3092,12 +3129,12 @@ static void AbsorbAsymmetric(KmOperation& operation, const Types::U8* data, Type
     operation.inputLength += length;
 }
 
-static bool PadToModulus(const KmOperation& operation, Types::U32 modulusBytes, Types::U8* padded)
+static bool PadToModulus(const Types::U8* data, Types::U32 length, Types::U32 modulusBytes, Types::U8* padded)
 {
-    if (operation.inputLength > modulusBytes) return false;
+    if (length > modulusBytes) return false;
 
     std::memset(padded, 0, modulusBytes);
-    std::memcpy(padded + modulusBytes - operation.inputLength, operation.input, operation.inputLength);
+    if (length != 0) std::memcpy(padded + modulusBytes - length, data, length);
 
     return true;
 }
@@ -3183,7 +3220,7 @@ static Types::I32 FinishRsaSigning(const KmOperation& operation, const KmIndata&
     }
     else
     {
-        if (!PadToModulus(operation, modulusBytes, padded)) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
+        if (!PadToModulus(message, messageLength, modulusBytes, padded)) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
 
         if (signing)
         {
@@ -3228,7 +3265,7 @@ static Types::I32 FinishRsaCipher(const KmOperation& operation, const Rsa::Publi
     }
     else
     {
-        if (!PadToModulus(operation, modulusBytes, padded)) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
+        if (!PadToModulus(operation.input, operation.inputLength, modulusBytes, padded)) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
 
         ok = encrypting ? Rsa::RawPublic(publicKey, padded, modulusBytes, gKeyMintBin0)
                         : Rsa::RawPrivate(key, padded, modulusBytes, gKeyMintBin0);
@@ -3583,6 +3620,31 @@ static Types::I32 OperationConsume(KmOperation& operation, const Types::U8* inpu
     return Scm::KEYMINT_ERROR_OK;
 }
 
+static Types::I32 AbsorbRequestAad(KmOperation& operation, const KmParamSet& params, bool& hadAad)
+{
+    hadAad = false;
+
+    const KmParam* aad = ParamsFind(params, Scm::KM_TAG_ASSOCIATED_DATA);
+
+    if (aad == nullptr || !aad->hasBytes) return Scm::KEYMINT_ERROR_OK;
+
+    hadAad = true;
+
+    if (operation.algorithm == Scm::KM_ALGORITHM_HMAC)
+    {
+        if (aad->bytesLength != 0) Sha256Update(operation.hash, params.arena + aad->bytesOffset, aad->bytesLength);
+
+        return Scm::KEYMINT_ERROR_OK;
+    }
+
+    if (operation.blockMode != Scm::KM_BLOCK_MODE_GCM) return Scm::KEYMINT_ERROR_INVALID_ARGUMENT;
+    if (operation.aadFinished) return Scm::KEYMINT_ERROR_INVALID_ARGUMENT;
+
+    if (aad->bytesLength != 0) OperationAbsorbAad(operation, params.arena + aad->bytesOffset, aad->bytesLength);
+
+    return Scm::KEYMINT_ERROR_OK;
+}
+
 static Types::I32 KeyMintUpdate(const KmIndata& request, const KmParamSet& params, KmOutdata& response)
 {
     KmOperation* operation = FindOperation(request.long0);
@@ -3598,26 +3660,20 @@ static Types::I32 KeyMintUpdate(const KmIndata& request, const KmParamSet& param
         return Scm::KEYMINT_ERROR_OK;
     }
 
-    const KmParam* aad = ParamsFind(params, Scm::KM_TAG_ASSOCIATED_DATA);
+    if (request.bin0.length > KEYMINT_MAX_OPERATION_INPUT) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
 
-    if (aad != nullptr && aad->hasBytes)
+    bool hadAad = false;
+    const Types::I32 aadResult = AbsorbRequestAad(*operation, params, hadAad);
+
+    if (aadResult != Scm::KEYMINT_ERROR_OK) return aadResult;
+
+    if (hadAad && request.bin0.length == 0)
     {
-        if (operation->algorithm == Scm::KM_ALGORITHM_HMAC)
-        {
-            Sha256Update(operation->hash, params.arena + aad->bytesOffset, aad->bytesLength);
-
-            return Scm::KEYMINT_ERROR_OK;
-        }
-
-        if (operation->blockMode != Scm::KM_BLOCK_MODE_GCM) return Scm::KEYMINT_ERROR_INVALID_ARGUMENT;
-        if (operation->aadFinished) return Scm::KEYMINT_ERROR_INVALID_ARGUMENT;
-
-        OperationAbsorbAad(*operation, params.arena + aad->bytesOffset, aad->bytesLength);
+        response.hasBin0 = true;
+        response.bin0Length = 0;
 
         return Scm::KEYMINT_ERROR_OK;
     }
-
-    if (request.bin0.length > KEYMINT_MAX_OPERATION_INPUT) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
 
     Types::U32 produced = 0;
     const Types::I32 result = OperationConsume(*operation, request.bin0.data, request.bin0.length, false, produced);
@@ -3630,13 +3686,28 @@ static Types::I32 KeyMintUpdate(const KmIndata& request, const KmParamSet& param
     return Scm::KEYMINT_ERROR_OK;
 }
 
-static Types::I32 KeyMintFinish(const KmIndata& request, KmOutdata& response)
+static Types::I32 KeyMintFinish(const KmIndata& request, const KmParamSet& params, KmOutdata& response)
 {
     KmOperation* operation = FindOperation(request.long0);
 
     if (!request.hasLong0 || operation == nullptr) return Scm::KEYMINT_ERROR_INVALID_OPERATION_HANDLE;
-    if (request.bin0.length > KEYMINT_MAX_OPERATION_INPUT) return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
+    if (request.bin0.length > KEYMINT_MAX_OPERATION_INPUT)
+    {
+        ReleaseOperation(*operation);
+
+        return Scm::KEYMINT_ERROR_INVALID_INPUT_LENGTH;
+    }
     if (IsAsymmetric(operation->algorithm)) return FinishAsymmetric(*operation, request, response);
+
+    bool hadAad = false;
+    const Types::I32 aadResult = AbsorbRequestAad(*operation, params, hadAad);
+
+    if (aadResult != Scm::KEYMINT_ERROR_OK)
+    {
+        ReleaseOperation(*operation);
+
+        return aadResult;
+    }
 
     Types::U32 produced = 0;
     Types::I32 result = OperationConsume(*operation, request.bin0.data, request.bin0.length, true, produced);
@@ -4206,7 +4277,7 @@ static Types::I32 KeyMintDispatch(const KmIndata& request, KmOutdata& response, 
             return KeyMintUpdate(request, gRequestParams, response);
 
         case Scm::KEYMINT_CMD_FINISH:
-            return KeyMintFinish(request, response);
+            return KeyMintFinish(request, gRequestParams, response);
 
         case Scm::KEYMINT_CMD_ABORT:
             return KeyMintAbort(request);
@@ -5593,7 +5664,9 @@ void Scm::Shutdown()
 {
     std::memset(gIceSlots, 0, sizeof(gIceSlots));
     std::memset(gObjects, 0, sizeof(gObjects));
-    std::memset(gSessionKey, 0, sizeof(gSessionKey));
+    std::memset(gGatekeeperFailures, 0, sizeof(gGatekeeperFailures));
+    Crypto::SecureZero(gSessionKey, sizeof(gSessionKey));
+    Scm::KeyMintAbortAllOperations();
 
     gNextHandle = Scm::SMCINVOKE_FIRST_HANDLE;
     gNextShmBridgeHandle = Scm::MP_FIRST_SHM_BRIDGE_HANDLE;
@@ -5914,6 +5987,40 @@ bool Scm::RestoreState(const Scm::SavedState& saved)
     if (saved.pendingLoadIndex > Scm::SNAPSHOT_NO_PENDING_APP) return false;
     if (saved.nextHandle > Scm::SMCINVOKE_MAX_OBJECTS) return false;
 
+    for (Types::U32 index = 0; index < Scm::ICE_MAX_SLOTS; ++index)
+    {
+        if (saved.iceSlots[index].keySize > Scm::ICE_KEY_BYTES) return false;
+    }
+
+    for (Types::U32 index = 0; index < Scm::SMCINVOKE_MAX_OBJECTS; ++index)
+    {
+        if (saved.objects[index].type > static_cast<Types::U32>(Scm::ObjectType::QtiKeymasterTa)) return false;
+    }
+
+    for (Types::U32 index = 0; index < Scm::KEYMINT_MAX_OPERATIONS; ++index)
+    {
+        const Scm::SavedOperation& source = saved.operations[index];
+
+        if (source.keyLength > Scm::KEYMINT_MAX_KEY_BYTES) return false;
+        if (source.blockLength > AES_BLOCK_BYTES) return false;
+        if (source.holdLength > AES_BLOCK_BYTES) return false;
+        if (source.hashBufferLength > SHA256_BLOCK_BYTES) return false;
+
+        if (source.active != 0)
+        {
+            if (source.algorithm == Scm::KM_ALGORITHM_HMAC)
+            {
+                if (source.macBits == 0 || (source.macBits & 7u) != 0 || source.macBits / 8u > Scm::SHA256_DIGEST_BYTES) return false;
+            }
+            else if (source.blockMode == Scm::KM_BLOCK_MODE_GCM)
+            {
+                if (source.macBits == 0 || (source.macBits & 7u) != 0 || source.macBits / 8u > AES_BLOCK_BYTES) return false;
+            }
+        }
+    }
+
+    if (!HwVault::RestoreState(saved.hwVault)) return false;
+
     gNextShmBridgeHandle = saved.nextShmBridgeHandle;
     gRandomState = saved.randomState;
     gCallCount = saved.callCount;
@@ -5923,6 +6030,7 @@ bool Scm::RestoreState(const Scm::SavedState& saved)
     gInvokeErrorsLogged = saved.invokeErrorsLogged;
     gInitialised = saved.initialised != 0;
     gPendingLoad = nullptr;
+    std::memset(gGatekeeperFailures, 0, sizeof(gGatekeeperFailures));
 
     for (Types::U32 index = 0; index < QSEE_APP_COUNT; ++index)
     {
@@ -5965,17 +6073,10 @@ bool Scm::RestoreState(const Scm::SavedState& saved)
     gReportedVendorPatchlevel = saved.reportedVendorPatchlevel;
     gReportedBootPatchlevel = saved.reportedBootPatchlevel;
 
-    if (!HwVault::RestoreState(saved.hwVault)) return false;
-
     for (Types::U32 index = 0; index < Scm::KEYMINT_MAX_OPERATIONS; ++index)
     {
         KmOperation& operation = gOperations[index];
         const Scm::SavedOperation& source = saved.operations[index];
-
-        if (source.keyLength > Scm::KEYMINT_MAX_KEY_BYTES) return false;
-        if (source.blockLength > AES_BLOCK_BYTES) return false;
-        if (source.holdLength > AES_BLOCK_BYTES) return false;
-        if (source.hashBufferLength > SHA256_BLOCK_BYTES) return false;
 
         std::memset(&operation, 0, sizeof(operation));
         operation.handle = source.handle;

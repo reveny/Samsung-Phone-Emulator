@@ -436,17 +436,24 @@ static void PutDigits(Types::U8* output, Types::U32 value, Types::U32 count)
 
 bool Der::Time(Der::Writer& writer, Types::I64 unixSeconds)
 {
-    if (unixSeconds < 0) return Fail(writer);
+    Types::I64 days = unixSeconds / SECONDS_PER_DAY;
+    Types::I64 remainder = unixSeconds % SECONDS_PER_DAY;
+
+    if (remainder < 0)
+    {
+        remainder += SECONDS_PER_DAY;
+        --days;
+    }
 
     Types::I64 year = 0;
     Types::U32 month = 0;
     Types::U32 day = 0;
 
-    CivilFromDays(unixSeconds / SECONDS_PER_DAY, year, month, day);
+    CivilFromDays(days, year, month, day);
 
-    const Types::U32 secondOfDay = static_cast<Types::U32>(unixSeconds % SECONDS_PER_DAY);
+    const Types::U32 secondOfDay = static_cast<Types::U32>(remainder);
 
-    if (year > 9999) return Fail(writer);
+    if (year < 0 || year > 9999) return Fail(writer);
 
     Types::U8 text[16];
     Types::U32 length = 0;

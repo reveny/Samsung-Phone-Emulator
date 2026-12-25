@@ -120,12 +120,14 @@ static void Command()
                     Types::U8 difference = 0;
                     for (Types::U32 index = 0; index < K250a::KEY_BYTES; ++index) difference |= entry.key[index] ^ data[index];
                     const K250a::Slot previous = entry;
-                    const Types::U64 now = static_cast<Types::U64>(std::time(nullptr));
+                    const std::time_t rawNow = std::time(nullptr);
+                    const Types::U64 now = rawNow > 0 ? static_cast<Types::U64>(rawNow) : 0ull;
                     Types::U32 timeout = 0;
                     if (entry.retryAfter > now)
                     {
                         payload[0] = 3;
-                        timeout = static_cast<Types::U32>(entry.retryAfter - now);
+                        const Types::U64 remaining = entry.retryAfter - now;
+                        timeout = remaining > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<Types::U32>(remaining);
                     }
                     else if (!entry.written) payload[0] = 1;
                     else if (difference)
@@ -159,7 +161,8 @@ static void Command()
                                 payload[index + 5] = static_cast<Types::U8>(timeout >> ((3 - index) * 8));
                         }
                     }
-                    status = Persist() ? 0x9000 : 0x6581;
+                    const bool changed = entry.failures != previous.failures || entry.retryAfter != previous.retryAfter;
+                    status = (!changed || Persist()) ? 0x9000 : 0x6581;
                     if (status != 0x9000)
                     {
                         entry = previous;

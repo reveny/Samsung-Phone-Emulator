@@ -91,6 +91,8 @@ static Types::U8 gDeviceKey[SpKeymaster::SECRET_BYTES];
 static Types::U8 gPresharedSecret[SpKeymaster::SECRET_BYTES];
 static bool gHavePreshared = false;
 static bool gDeviceKeyReady = false;
+static Types::U8 gDeviceIdsRecord[Scm::KM_MAX_DEVICE_IDS_BYTES];
+static Types::U32 gDeviceIdsRecordLength = 0;
 static OperationSlot gOperations[SpKeymaster::MAX_OPERATIONS];
 static Types::U32 gRequests = 0;
 static Types::I32 gLastError = 0;
@@ -721,6 +723,17 @@ static OperationSlot* AllocateSlot()
     return nullptr;
 }
 
+static void AbortEngineOperation(Types::U64 handle)
+{
+    EngineRequest engine;
+    EngineReply reply;
+
+    EngineDefaults(engine, Scm::KEYMINT_CMD_ABORT);
+    engine.hasLong0 = true;
+    engine.long0 = handle;
+    CallEngine(engine, reply);
+}
+
 static Types::U32 Respond(Types::U8* response, Types::U32 capacity, Types::I32 status, Types::U32 length)
 {
     if (capacity < 4) return 0;
@@ -728,7 +741,9 @@ static Types::U32 Respond(Types::U8* response, Types::U32 capacity, Types::I32 s
     Store32(response, static_cast<Types::U32>(status));
     gLastError = status;
 
-    return length < 4 ? 4 : length;
+    const Types::U32 written = length < 4 ? 4 : length;
+
+    return written > capacity ? capacity : written;
 }
 
 static Types::U32 BlobResponse(Types::U8* response, Types::U32 capacity, const EngineReply& reply, Types::U32 offsetField)
@@ -857,6 +872,9 @@ static Types::U32 ExportKey(const Types::U8* request, Types::U32 length, Types::
     EngineReply reply;
     const Types::U32 dataOffset = 0x14;
 
+    std::memset(response, 0, capacity < dataOffset ? capacity : dataOffset);
+
+    if (capacity < dataOffset) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_INPUT_LENGTH, capacity);
     if (length < 0x20) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, dataOffset);
     if (!RequestBlob(request, length, 4, blob, blobLength, inner, innerLength))
     {
@@ -896,6 +914,7 @@ static Types::U32 Begin(const Types::U8* request, Types::U32 length, Types::U8* 
 
     std::memset(response, 0, capacity < responseBytes ? capacity : responseBytes);
 
+    if (capacity < responseBytes) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_INPUT_LENGTH, capacity);
     if (length < 0x18) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, responseBytes);
     if (!RequestBlob(request, length, 8, blob, blobLength, inner, innerLength))
     {
@@ -970,11 +989,13 @@ static Types::U32 Update(const Types::U8* request, Types::U32 length, Types::U8*
 
     std::memset(response, 0, capacity < dataOffset ? capacity : dataOffset);
 
+    if (capacity < dataOffset) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_INPUT_LENGTH, capacity);
     if (length < 0x1C) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, dataOffset);
 
     const Types::U64 handle = Load64(request + 4);
+    OperationSlot* slot = FindOperation(handle);
 
-    if (!FindOperation(handle)) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_OPERATION_HANDLE, dataOffset);
+    if (!slot) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_OPERATION_HANDLE, dataOffset);
     if (!ParseLegacyParams(request, length, Load32(request + 0xC), Load32(request + 0x10), params) ||
         !InputSlice(request, length, 0x14, input, inputLength))
     {
@@ -993,9 +1014,12 @@ static Types::U32 Update(const Types::U8* request, Types::U32 length, Types::U8*
 
     if (reply.error != 0)
     {
-        FindOperation(handle)->active = false;
+        const Types::I32 error = static_cast<Types::I32>(reply.error);
 
-        return Respond(response, capacity, static_cast<Types::I32>(reply.error), dataOffset);
+        slot->active = false;
+        AbortEngineOperation(handle);
+
+        return Respond(response, capacity, error, dataOffset);
     }
 
     if (!Inside(dataOffset, reply.bin0Length, capacity)) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_INPUT_LENGTH, dataOffset);
@@ -1105,11 +1129,12 @@ static Types::U32 Finish(const Types::U8* request, Types::U32 length, Types::U8*
 
     if (!slot) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_OPERATION_HANDLE, dataOffset);
 
-    slot->active = false;
-
     if (!ParseLegacyParams(request, length, Load32(request + 0xC), Load32(request + 0x10), params) ||
         !InputSlice(request, length, 0x14, input, inputLength))
     {
+        slot->active = false;
+        AbortEngineOperation(handle);
+
         return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, dataOffset);
     }
 
@@ -1119,7 +1144,13 @@ static Types::U32 Finish(const Types::U8* request, Types::U32 length, Types::U8*
     {
         const Types::U32 signatureOffset = Load32(request + 0x1C);
 
-        if (!Inside(signatureOffset, signatureLength, length)) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, dataOffset);
+        if (!Inside(signatureOffset, signatureLength, length))
+        {
+            slot->active = false;
+            AbortEngineOperation(handle);
+
+            return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, dataOffset);
+        }
 
         signature = request + signatureOffset;
     }
@@ -1132,6 +1163,9 @@ static Types::U32 Finish(const Types::U8* request, Types::U32 length, Types::U8*
     {
         if (!InternalToDer(signature, signatureLength, converted, sizeof(converted), convertedLength))
         {
+            slot->active = false;
+            AbortEngineOperation(handle);
+
             return Respond(response, capacity, SpKeymaster::ERROR_VERIFICATION_FAILED, dataOffset);
         }
 
@@ -1150,7 +1184,14 @@ static Types::U32 Finish(const Types::U8* request, Types::U32 length, Types::U8*
     engine.bin1Length = signatureLength;
     engine.params = &params;
 
-    if (!CallEngine(engine, reply)) return Respond(response, capacity, SpKeymaster::ERROR_UNKNOWN, dataOffset);
+    slot->active = false;
+
+    if (!CallEngine(engine, reply))
+    {
+        AbortEngineOperation(handle);
+
+        return Respond(response, capacity, SpKeymaster::ERROR_UNKNOWN, dataOffset);
+    }
     if (reply.error != 0) return Respond(response, capacity, static_cast<Types::I32>(reply.error), dataOffset);
 
     const Types::U8* output = reply.bin0;
@@ -1297,10 +1338,7 @@ static bool RequestsDeviceIds(const ParamList& params)
 
 static bool AddDeviceIds(ParamList& params)
 {
-    static Types::U8 record[Scm::KM_MAX_DEVICE_IDS_BYTES];
-    static Types::U32 recordLength = 0;
-
-    if (recordLength == 0)
+    if (gDeviceIdsRecordLength == 0)
     {
         DeviceIds::Values values = {};
 
@@ -1309,18 +1347,18 @@ static bool AddDeviceIds(ParamList& params)
         EnsureDeviceKey();
         Scm::StrongBoxEnter(gDeviceKey);
 
-        const bool sealed = Scm::BuildDeviceIds(values, record, sizeof(record), recordLength);
+        const bool sealed = Scm::BuildDeviceIds(values, gDeviceIdsRecord, sizeof(gDeviceIdsRecord), gDeviceIdsRecordLength);
 
         Scm::StrongBoxLeave();
 
         if (!sealed)
         {
-            recordLength = 0;
+            gDeviceIdsRecordLength = 0;
             return false;
         }
     }
 
-    return AddBytes(params, Scm::KM_TAG_SAMSUNG_DEVICE_IDS, record, recordLength);
+    return AddBytes(params, Scm::KM_TAG_SAMSUNG_DEVICE_IDS, gDeviceIdsRecord, gDeviceIdsRecordLength);
 }
 
 static Types::U32 AttestKey(const Types::U8* request, Types::U32 length, Types::U8* response, Types::U32 capacity)
@@ -1336,6 +1374,8 @@ static Types::U32 AttestKey(const Types::U8* request, Types::U32 length, Types::
     const Types::U32 tableOffset = 0x18;
 
     std::memset(response, 0, capacity < tableOffset ? capacity : tableOffset);
+
+    if (capacity < tableOffset) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_INPUT_LENGTH, capacity);
 
     if (length < 0x5C) return Respond(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, tableOffset);
     if (!RequestBlob(request, length, 4, blob, blobLength, inner, innerLength))
@@ -1547,7 +1587,7 @@ static Types::U32 ComputeSharedHmac(const Types::U8* request, Types::U32 length,
         return CborResponse(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, nullptr, 0);
     }
 
-    if (!CborHead(request, length, offset, major, value) || major != 2 || !Inside(offset, static_cast<Types::U32>(value), length))
+    if (!CborHead(request, length, offset, major, value) || major != 2 || value > static_cast<Types::U64>(length - offset))
     {
         return CborResponse(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, nullptr, 0);
     }
@@ -1614,6 +1654,11 @@ static Types::U32 Configure(const Types::U8* request, Types::U32 length, Types::
         return CborResponse(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, nullptr, 0);
     }
 
+    if (pairs > static_cast<Types::U64>((length - offset) / 2u))
+    {
+        return CborResponse(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, nullptr, 0);
+    }
+
     for (Types::U64 index = 0; index < pairs; ++index)
     {
         Types::U8 labelMajor = 0;
@@ -1621,10 +1666,25 @@ static Types::U32 Configure(const Types::U8* request, Types::U32 length, Types::
         Types::U8 valueMajor = 0;
         Types::U64 value = 0;
 
-        if (!CborHead(request, length, offset, labelMajor, label)) break;
-        if (!CborHead(request, length, offset, valueMajor, value)) break;
-        if (valueMajor == 2 || valueMajor == 3) offset += static_cast<Types::U32>(value);
+        if (!CborHead(request, length, offset, labelMajor, label) ||
+            !CborHead(request, length, offset, valueMajor, value))
+        {
+            return CborResponse(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, nullptr, 0);
+        }
+
+        if (valueMajor == 2 || valueMajor == 3)
+        {
+            if (value > static_cast<Types::U64>(length - offset))
+            {
+                return CborResponse(response, capacity, SpKeymaster::ERROR_INVALID_ARGUMENT, nullptr, 0);
+            }
+
+            offset += static_cast<Types::U32>(value);
+            continue;
+        }
+
         if (labelMajor != 0 || valueMajor != 0) continue;
+        if (label > 0xFFFFFFFFull) continue;
 
         const Types::U32 tag = static_cast<Types::U32>(label);
 
@@ -1647,7 +1707,11 @@ void SpKeymaster::Reset()
     for (Types::U32 index = 0; index < SpKeymaster::MAX_OPERATIONS; ++index) gOperations[index] = {};
 
     Crypto::SecureZero(gPresharedSecret, sizeof(gPresharedSecret));
+    Crypto::SecureZero(gDeviceKey, sizeof(gDeviceKey));
+    Crypto::SecureZero(gDeviceIdsRecord, sizeof(gDeviceIdsRecord));
     gHavePreshared = false;
+    gDeviceKeyReady = false;
+    gDeviceIdsRecordLength = 0;
     gRequests = 0;
     gLastError = 0;
 }

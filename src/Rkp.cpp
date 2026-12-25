@@ -32,8 +32,46 @@ void Rkp::SaveState(Rkp::SavedState& destination)
     destination.protectedKernel = gProtected;
 }
 
-void Rkp::RestoreState(const Rkp::SavedState& source)
+bool Rkp::RestoreState(const Rkp::SavedState& source)
 {
+    if (source.poolSize == 0)
+    {
+        if (source.poolAddress != 0 || source.started || source.protectedKernel) return false;
+    }
+    else
+    {
+        if (source.poolSize > Rkp::POOL_BYTES || (source.poolAddress & (PAGE_BYTES - 1)) != 0 ||
+            (source.poolSize & (PAGE_BYTES - 1)) != 0 || source.poolAddress + source.poolSize < source.poolAddress)
+        {
+            return false;
+        }
+    }
+
+    if (source.protectedKernel && !source.started) return false;
+
+    const Types::U32 poolPages = static_cast<Types::U32>(source.poolSize / PAGE_BYTES);
+
+    for (Types::U32 i = 0; i < MAX_PAGES; ++i)
+    {
+        if (i >= poolPages)
+        {
+            if (source.allocations[i] != 0) return false;
+            continue;
+        }
+
+        const Types::U32 run = source.allocations[i];
+
+        if (run == 0) continue;
+        if (run == ~Types::U32(0) || run > poolPages - i) return false;
+
+        for (Types::U32 j = 1; j < run; ++j)
+        {
+            if (source.allocations[i + j] != ~Types::U32(0)) return false;
+        }
+
+        i += run - 1;
+    }
+
     gPoolAddress = source.poolAddress;
     gPoolSize = source.poolSize;
     std::memcpy(gAllocations, source.allocations, sizeof(gAllocations));
@@ -43,6 +81,8 @@ void Rkp::RestoreState(const Rkp::SavedState& source)
     std::memcpy(gInitialData, source.initialData, sizeof(gInitialData));
     gStarted = source.started;
     gProtected = source.protectedKernel;
+
+    return true;
 }
 
 Types::Status Rkp::Configure(Types::U64 address, Types::U64 size)
@@ -272,16 +312,19 @@ static bool SetDirectoryWritable(CpuState::Core& core, bool writable)
 {
     Mmu::TranslationResult result = {};
     Mmu::FaultInfo fault = {};
-    if (!Types::IsOk(Mmu::TranslateCoherent(core,core.x[2], Types::AccessType::Read, result, fault))) return false;
+    if (!Types::IsOk(Mmu::TranslateCoherent(core,core.x[2], Types::AccessType::Read, result, fault)) || result.physicalAddress == 0)
+    {
+        return false;
+    }
     Types::U64* slot = nullptr;
     for (Types::U64& page : gPageDirectories)
     {
-        if (page == result.physicalAddress)
+        if (page != 0 && page == result.physicalAddress)
         {
             slot = &page;
             break;
         }
-        if (!page && !slot) slot = &page;
+        if (!writable && !page && !slot) slot = &page;
     }
     if (!slot || !Rkp::SetPageWritable(core, core.x[2], writable)) return false;
     *slot = writable ? 0 : result.physicalAddress;

@@ -493,6 +493,13 @@ void Spss::SaveState(Spss::SavedState& saved)
 
 bool Spss::RestoreState(const Spss::SavedState& saved)
 {
+    const bool nextAsserted = saved.irqAsserted != 0;
+    const bool level = (saved.irqStatus & ~saved.irqMask) != 0u;
+
+    if (level != nextAsserted) return false;
+    if (interruptLine != Irq::INVALID_LINE && Irq::CurrentLevel(interruptLine) != level) return false;
+    if (!Spu::RestoreState(saved.spu)) return false;
+
     glinkAddress = saved.glinkAddress;
     irqStatus = saved.irqStatus;
     irqMask = saved.irqMask;
@@ -503,16 +510,11 @@ bool Spss::RestoreState(const Spss::SavedState& saved)
     codeSize = saved.codeSize;
     glinkSize = saved.glinkSize;
     booted = saved.booted != 0;
-    irqAsserted = saved.irqAsserted != 0;
+    irqAsserted = nextAsserted;
     bootCount = saved.bootCount;
     shutdownCount = saved.shutdownCount;
     glinkAttachCount = saved.glinkAttachCount;
     glinkRejectCount = saved.glinkRejectCount;
-    Spu::RestoreState(saved.spu);
 
-    const bool level = (irqStatus & ~irqMask) != 0u;
-
-    if (level != irqAsserted) return false;
-
-    return interruptLine == Irq::INVALID_LINE || Irq::CurrentLevel(interruptLine) == level;
+    return true;
 }
