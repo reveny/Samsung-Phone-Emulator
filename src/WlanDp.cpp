@@ -225,12 +225,16 @@ namespace
 
         if (!Usable(ring, entryDwords)) return false;
 
+        head %= ring.dwords;
+
+        if (head % entryDwords != 0 || head + entryDwords > ring.dwords) return false;
+
         const Types::U32 tail = Register(r2 + R2_TAIL) % ring.dwords;
         const Types::U32 next = (head + entryDwords) % ring.dwords;
 
         if (next == tail) return false;
+        if (!Types::IsOk(Memory::WriteBlock(ring.base + Types::U64(head) * 4, entry, entryDwords * 4))) return false;
 
-        Memory::WriteBlock(ring.base + Types::U64(head) * 4, entry, entryDwords * 4);
         head = next;
         Publish(ring.pointerAddress, head);
         Raise(ring);
@@ -239,6 +243,8 @@ namespace
 
     const Peer* FindPeer(const Types::U8* mac)
     {
+        if (!mac) return nullptr;
+
         for (const Peer& peer : gState.peers)
         {
             if (peer.valid && std::memcmp(peer.mac, mac, 6) == 0) return &peer;
@@ -354,6 +360,14 @@ namespace
         }
 
         const Types::U32 headerBytes = (ip[0] & 0xF) * 4;
+
+        if (headerBytes < IPV4_HEADER_BYTES || NetStack::ETHERNET_HEADER_BYTES + headerBytes + 4 > length)
+        {
+            LOG_WARN(Log::Category::Device, "wlandp: %s proto %u %u.%u.%u.%u -> %u.%u.%u.%u length %u", direction, ip[9], ip[12], ip[13], ip[14],
+                     ip[15], ip[16], ip[17], ip[18], ip[19], length);
+            return;
+        }
+
         const Types::U8* transport = ip + headerBytes;
 
         LOG_WARN(Log::Category::Device, "wlandp: %s proto %u %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u length %u", direction, ip[9], ip[12], ip[13], ip[14], ip[15],
@@ -388,7 +402,7 @@ namespace
         const Types::U32 offset = descriptor[3] >> 23;
         const Types::U32 encap = (descriptor[2] >> 2) & 0x3;
 
-        if ((descriptor[2] & EXTENSION_DESCRIPTOR) || buffer == 0 || length == 0 || length > RX_BUFFER_BYTES)
+        if ((descriptor[2] & EXTENSION_DESCRIPTOR) || buffer == 0 || length == 0 || length > RX_BUFFER_BYTES || buffer > ~Types::U64(0) - offset)
         {
             if (gRuntime.trace) LOG_WARN(Log::Category::Device, "wlandp: tx dropped words %08x %08x %08x", descriptor[1], descriptor[2], descriptor[3]);
 
@@ -399,7 +413,11 @@ namespace
         Types::U8 frame[RX_BUFFER_BYTES];
         Types::U8 ethernet[NetStack::MAX_FRAME_BYTES];
 
-        Memory::ReadBlock(buffer + offset, frame, length);
+        if (!Types::IsOk(Memory::ReadBlock(buffer + offset, frame, length)))
+        {
+            ++gState.stats.txDropped;
+            return;
+        }
 
         Types::U32 ethernetLength = 0;
 
@@ -449,13 +467,14 @@ namespace
 
         tail %= ring.dwords;
 
-        if (tail == head) return;
+        if (head % TCL_ENTRY_DWORDS != 0 || tail % TCL_ENTRY_DWORDS != 0 || tail == head) return;
 
         while (tail != head && burst++ < MAX_BURST)
         {
             Types::U32 descriptor[TCL_ENTRY_DWORDS] = {};
 
-            Memory::ReadBlock(ring.base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
+            if (!Types::IsOk(Memory::ReadBlock(ring.base + Types::U64(tail) * 4, descriptor, sizeof(descriptor)))) break;
+
             tail = (tail + TCL_ENTRY_DWORDS) % ring.dwords;
             Forward(descriptor + TCL_HEADER_DWORDS);
             CompleteTransmit(descriptor + TCL_HEADER_DWORDS);
@@ -495,20 +514,23 @@ namespace
     {
         const Ring ring = UmacRing(REO_CMD_R0, true);
 
-        if (ring.base == 0 || ring.entryDwords == 0 || ring.dwords < ring.entryDwords) return;
+        if (ring.base == 0 || ring.entryDwords < 2 || ring.dwords < 2 * ring.entryDwords || ring.dwords % ring.entryDwords != 0) return;
 
         const Types::U32 head = Register(REO_CMD_R2 + R2_HEAD) % ring.dwords;
         Types::U32& tail = gState.reoCommandTail;
 
         tail %= ring.dwords;
 
-        if (tail == head) return;
+        if (head % ring.entryDwords != 0 || tail % ring.entryDwords != 0 || tail == head) return;
 
-        while (tail != head)
+        Types::U32 burst = 0;
+
+        while (tail != head && burst++ < MAX_BURST)
         {
             Types::U32 command[2] = {};
 
-            Memory::ReadBlock(ring.base + Types::U64(tail) * 4, command, sizeof(command));
+            if (!Types::IsOk(Memory::ReadBlock(ring.base + Types::U64(tail) * 4, command, sizeof(command)))) break;
+
             tail = (tail + ring.entryDwords) % ring.dwords;
             ++gState.stats.reoCommands;
 
@@ -522,15 +544,16 @@ namespace
     {
         HostRing& refill = gState.refill;
 
-        if (!refill.valid || refill.dwords < 2 * REFILL_ENTRY_DWORDS) return false;
+        if (!refill.valid || refill.base == 0 || refill.entryDwords != REFILL_ENTRY_DWORDS || refill.dwords < 2 * REFILL_ENTRY_DWORDS ||
+            refill.dwords % REFILL_ENTRY_DWORDS != 0) return false;
 
         const Types::U32 head = ReadPointer(refill.headAddress) % refill.dwords;
 
         gState.refillTail %= refill.dwords;
 
-        if (gState.refillTail == head) return false;
+        if (head % REFILL_ENTRY_DWORDS != 0 || gState.refillTail % REFILL_ENTRY_DWORDS != 0 || gState.refillTail == head) return false;
+        if (!Types::IsOk(Memory::ReadBlock(refill.base + Types::U64(gState.refillTail) * 4, entry, REFILL_ENTRY_DWORDS * 4))) return false;
 
-        Memory::ReadBlock(refill.base + Types::U64(gState.refillTail) * 4, entry, REFILL_ENTRY_DWORDS * 4);
         gState.refillTail = (gState.refillTail + refill.entryDwords) % refill.dwords;
         Publish(refill.tailAddress, gState.refillTail);
         return true;
@@ -551,6 +574,10 @@ namespace
 
         if (!Usable(reo, REO_ENTRY_DWORDS)) return false;
 
+        gState.reoHead %= reo.dwords;
+
+        if (gState.reoHead % REO_ENTRY_DWORDS != 0) return false;
+
         const Types::U32 reoTail = Register(REO2SW1_R2 + R2_TAIL) % reo.dwords;
 
         if ((gState.reoHead + REO_ENTRY_DWORDS) % reo.dwords == reoTail) return false;
@@ -564,6 +591,9 @@ namespace
         }
 
         const Types::U64 buffer = Types::U64(refill[0]) | (Types::U64(refill[1] & 0xFF) << 32);
+
+        if (buffer == 0) return false;
+
         const bool multicast = (frame[0] & 1) != 0;
         const Types::U32 peerMeta = peer->peerId | (peer->vdevId << PEER_META_VDEV_SHIFT);
         Types::U8 packet[RX_BUFFER_BYTES] = {};
@@ -578,7 +608,8 @@ namespace
         packet[MPDU_START_PEER_ID] = static_cast<Types::U8>(peer->peerId);
         packet[MPDU_START_PEER_ID + 1] = static_cast<Types::U8>(peer->peerId >> 8);
         std::memcpy(packet + RX_TLV_BYTES, frame, length);
-        Memory::WriteBlock(buffer, packet, RX_TLV_BYTES + length);
+
+        if (!Types::IsOk(Memory::WriteBlock(buffer, packet, RX_TLV_BYTES + length))) return false;
 
         Types::U32 descriptor[REO_ENTRY_DWORDS] = {};
         descriptor[0] = refill[0];
@@ -650,11 +681,14 @@ void WlanDp::HostRingSetup(const Types::U32* words, Types::U32 count)
     refill.tailAddress = Types::U64(words[SRING_TAIL_LSB]) | (Types::U64(words[SRING_TAIL_MSB]) << 32);
     gState.refillTail = 0;
 
-    if (refill.entryDwords != REFILL_ENTRY_DWORDS) refill.valid = false;
+    if (refill.base == 0 || refill.entryDwords != REFILL_ENTRY_DWORDS || refill.dwords < 2 * REFILL_ENTRY_DWORDS ||
+        refill.dwords % REFILL_ENTRY_DWORDS != 0) refill.valid = false;
 }
 
 void WlanDp::PeerMapped(Types::U32 vdevId, Types::U32 peerId, const Types::U8* mac)
 {
+    if (!mac) return;
+
     Peer* slot = nullptr;
     Peer* empty = nullptr;
 
@@ -701,5 +735,15 @@ void WlanDp::SaveState(std::vector<Types::U8>& blob)
 
 bool WlanDp::RestoreState(StateBlob::Cursor& cursor)
 {
-    return StateBlob::Get(cursor, &gState, sizeof(gState));
+    State loaded = {};
+
+    if (!StateBlob::Get(cursor, &loaded, sizeof(loaded))) return false;
+    if (loaded.refill.valid && (loaded.refill.base == 0 || loaded.refill.entryDwords != REFILL_ENTRY_DWORDS ||
+                                loaded.refill.dwords < 2 * REFILL_ENTRY_DWORDS || loaded.refill.dwords % REFILL_ENTRY_DWORDS != 0))
+    {
+        return false;
+    }
+
+    gState = loaded;
+    return true;
 }

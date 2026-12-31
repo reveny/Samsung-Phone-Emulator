@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <vector>
 
 namespace
@@ -152,20 +153,27 @@ namespace
         return gDevice.eventContexts + Types::U64(ring) * Mhi::CONTEXT_BYTES;
     }
 
+    bool InRing(Types::U64 pointer, Types::U64 base, Types::U64 length)
+    {
+        return length >= Mhi::ELEMENT_BYTES && length <= ~Types::U64(0) - base && pointer >= base && pointer - base <= length - Mhi::ELEMENT_BYTES;
+    }
+
     Types::U64 Advance(Types::U64 pointer, Types::U64 base, Types::U64 length)
     {
-        pointer += Mhi::ELEMENT_BYTES;
+        if (pointer < base || length < Mhi::ELEMENT_BYTES) return base;
 
-        if (pointer >= base + length) pointer = base;
+        const Types::U64 offset = pointer - base;
 
-        return pointer;
+        if (offset >= length || length - offset <= Mhi::ELEMENT_BYTES) return base;
+
+        return pointer + Mhi::ELEMENT_BYTES;
     }
 
     bool PostEvent(Types::U32 ring, Types::U64 pointer, Types::U32 dword0, Types::U32 dword1)
     {
         Device& device = gDevice;
 
-        if (ring >= device.config.eventRingCount || device.eventContexts == 0) return false;
+        if (ring >= device.config.eventRingCount || ring >= Mhi::MAX_EVENT_RINGS || device.eventContexts == 0) return false;
 
         const Types::U64 context = EventContext(ring);
         const Types::U64 base = Read64(context + CONTEXT_RBASE);
@@ -173,7 +181,7 @@ namespace
         const Types::U64 readPointer = Read64(context + CONTEXT_RP);
         const Types::U64 writePointer = Read64(context + CONTEXT_WP);
 
-        if (length < Mhi::ELEMENT_BYTES || readPointer < base || readPointer >= base + length) return false;
+        if (!InRing(readPointer, base, length)) return false;
 
         if (readPointer == writePointer)
         {
@@ -378,11 +386,12 @@ namespace
         const Types::U64 base = Read64(device.commandContext + CONTEXT_RBASE);
         const Types::U64 length = Read64(device.commandContext + CONTEXT_RLEN);
 
-        if (length < Mhi::ELEMENT_BYTES) return;
+        if (length < Mhi::ELEMENT_BYTES || length > ~Types::U64(0) - base) return;
 
-        if (device.commandReadPointer < base || device.commandReadPointer >= base + length)
+        if (!InRing(device.commandReadPointer, base, length))
         {
             device.commandReadPointer = Read64(device.commandContext + CONTEXT_RP);
+            if (!InRing(device.commandReadPointer, base, length)) return;
         }
 
         Types::U32 burst = 0;
@@ -410,8 +419,13 @@ namespace
         const Types::U64 writePointer = Read64(context + CONTEXT_WP);
         const Types::U32 eventRing = Read32(context + CHANNEL_ERINDEX);
 
-        if (length < Mhi::ELEMENT_BYTES) return;
-        if (state.readPointer < base || state.readPointer >= base + length) state.readPointer = Read64(context + CONTEXT_RP);
+        if (length < Mhi::ELEMENT_BYTES || length > ~Types::U64(0) - base) return;
+
+        if (!InRing(state.readPointer, base, length))
+        {
+            state.readPointer = Read64(context + CONTEXT_RP);
+            if (!InRing(state.readPointer, base, length)) return;
+        }
 
         std::vector<Types::U8> packet;
         Types::U32 burst = 0;
@@ -460,13 +474,20 @@ namespace
         const Types::U32 eventRing = Read32(context + CHANNEL_ERINDEX);
         const Types::U32 length = static_cast<Types::U32>(packet.size());
 
-        if (ringLength < Mhi::ELEMENT_BYTES) return false;
-        if (state.readPointer < base || state.readPointer >= base + ringLength) state.readPointer = Read64(context + CONTEXT_RP);
+        if (ringLength < Mhi::ELEMENT_BYTES || ringLength > ~Types::U64(0) - base) return false;
+
+        if (!InRing(state.readPointer, base, ringLength))
+        {
+            state.readPointer = Read64(context + CONTEXT_RP);
+            if (!InRing(state.readPointer, base, ringLength)) return false;
+        }
+
         if (state.readPointer == writePointer) return false;
 
         Types::U32 offset = 0;
+        Types::U32 burst = 0;
 
-        while (true)
+        while (burst++ < MAX_BURST)
         {
             if (state.readPointer == writePointer) break;
 
@@ -753,7 +774,7 @@ namespace
 
     bool Within(Types::U64 offset, Types::U64 base, Types::U64 span)
     {
-        return base != 0 && offset >= base && offset < base + span;
+        return base != 0 && offset >= base && offset - base < span;
     }
 }
 
@@ -761,9 +782,11 @@ void Mhi::Reset(const Config& config)
 {
     gDevice = {};
     gDevice.config = config;
+    if (gDevice.config.channelCount > MAX_CHANNELS) gDevice.config.channelCount = MAX_CHANNELS;
+    if (gDevice.config.eventRingCount > MAX_EVENT_RINGS) gDevice.config.eventRingCount = MAX_EVENT_RINGS;
     gDevice.environment = ExecEnv::Pbl;
     gDevice.state = State::Reset;
-    gDevice.mhiCfg = (config.eventRingCount << 16) | config.channelCount;
+    gDevice.mhiCfg = (gDevice.config.eventRingCount << 16) | gDevice.config.channelCount;
 }
 
 bool Mhi::Owns(Types::U64 offset)
@@ -837,6 +860,7 @@ bool Mhi::Send(Types::U32 channel, const Types::U8* data, Types::U32 length)
     Device& device = gDevice;
 
     if (channel >= device.config.channelCount || channel >= MAX_CHANNELS) return false;
+    if (length != 0 && !data) return false;
 
     ChannelState& state = device.channels[channel];
 
@@ -848,7 +872,8 @@ bool Mhi::Send(Types::U32 channel, const Types::U8* data, Types::U32 length)
         return false;
     }
 
-    state.pending.emplace_back(data, data + length);
+    if (length == 0) state.pending.emplace_back();
+    else state.pending.emplace_back(data, data + length);
     DrainInbound(channel);
     FlushEvents();
     return true;
@@ -873,7 +898,7 @@ Types::U32 Mhi::FreeBuffers(Types::U32 channel)
     const Types::U64 writePointer = Read64(context + CONTEXT_WP);
     const Types::U64 readPointer = device.channels[channel].readPointer;
 
-    if (ringLength < ELEMENT_BYTES || readPointer < base || readPointer >= base + ringLength) return 0;
+    if (!InRing(readPointer, base, ringLength) || !InRing(writePointer, base, ringLength)) return 0;
 
     const Types::U64 used = writePointer >= readPointer ? writePointer - readPointer : ringLength - (readPointer - writePointer);
     return static_cast<Types::U32>(used / ELEMENT_BYTES);
@@ -922,45 +947,47 @@ void Mhi::SaveState(std::vector<Types::U8>& blob)
 
 bool Mhi::RestoreState(StateBlob::Cursor& cursor)
 {
-    Device& device = gDevice;
+    auto loaded = std::make_unique<Device>();
+    loaded->config = gDevice.config;
+
     Types::U64 words[31] = {};
 
     StateBlob::Get(cursor, words, sizeof(words));
-    device.environment = static_cast<ExecEnv>(words[0]);
-    device.state = static_cast<State>(words[1]);
-    device.ready = words[2] != 0;
-    device.sysErr = words[3] != 0;
-    device.mhiCtrl = static_cast<Types::U32>(words[4]);
-    device.mhiCfg = static_cast<Types::U32>(words[5]);
-    device.channelContexts = words[6];
-    device.eventContexts = words[7];
-    device.commandContext = words[8];
-    device.ctrlBase = words[9];
-    device.ctrlLimit = words[10];
-    device.dataBase = words[11];
-    device.dataLimit = words[12];
-    device.commandReadPointer = words[13];
-    device.commandWritePointer = words[14];
-    device.commandPending = words[15] != 0;
-    device.commandDoorbellHigh = static_cast<Types::U32>(words[16]);
-    device.imageAddress = words[17];
-    device.imageSize = static_cast<Types::U32>(words[18]);
-    device.imageDoorbell = static_cast<Types::U32>(words[19]);
-    device.intVector = static_cast<Types::U32>(words[20]);
-    device.bhiStatus = static_cast<Types::U32>(words[21]);
-    device.txVectorAddress = words[22];
-    device.txVectorSize = static_cast<Types::U32>(words[23]);
-    device.txVectorDoorbell = static_cast<Types::U32>(words[24]);
-    device.txVectorStatus = static_cast<Types::U32>(words[25]);
-    device.rxVectorAddress = words[26];
-    device.rxVectorSize = static_cast<Types::U32>(words[27]);
-    device.rxVectorDoorbell = static_cast<Types::U32>(words[28]);
-    device.rxVectorStatus = static_cast<Types::U32>(words[29]);
-    device.environmentAnnounced = words[30] != 0;
-    StateBlob::Get(cursor, device.doorbellHigh, sizeof(device.doorbellHigh));
-    StateBlob::Get(cursor, device.eventDoorbellHigh, sizeof(device.eventDoorbellHigh));
+    loaded->environment = static_cast<ExecEnv>(words[0]);
+    loaded->state = static_cast<State>(words[1]);
+    loaded->ready = words[2] != 0;
+    loaded->sysErr = words[3] != 0;
+    loaded->mhiCtrl = static_cast<Types::U32>(words[4]);
+    loaded->mhiCfg = static_cast<Types::U32>(words[5]);
+    loaded->channelContexts = words[6];
+    loaded->eventContexts = words[7];
+    loaded->commandContext = words[8];
+    loaded->ctrlBase = words[9];
+    loaded->ctrlLimit = words[10];
+    loaded->dataBase = words[11];
+    loaded->dataLimit = words[12];
+    loaded->commandReadPointer = words[13];
+    loaded->commandWritePointer = words[14];
+    loaded->commandPending = words[15] != 0;
+    loaded->commandDoorbellHigh = static_cast<Types::U32>(words[16]);
+    loaded->imageAddress = words[17];
+    loaded->imageSize = static_cast<Types::U32>(words[18]);
+    loaded->imageDoorbell = static_cast<Types::U32>(words[19]);
+    loaded->intVector = static_cast<Types::U32>(words[20]);
+    loaded->bhiStatus = static_cast<Types::U32>(words[21]);
+    loaded->txVectorAddress = words[22];
+    loaded->txVectorSize = static_cast<Types::U32>(words[23]);
+    loaded->txVectorDoorbell = static_cast<Types::U32>(words[24]);
+    loaded->txVectorStatus = static_cast<Types::U32>(words[25]);
+    loaded->rxVectorAddress = words[26];
+    loaded->rxVectorSize = static_cast<Types::U32>(words[27]);
+    loaded->rxVectorDoorbell = static_cast<Types::U32>(words[28]);
+    loaded->rxVectorStatus = static_cast<Types::U32>(words[29]);
+    loaded->environmentAnnounced = words[30] != 0;
+    StateBlob::Get(cursor, loaded->doorbellHigh, sizeof(loaded->doorbellHigh));
+    StateBlob::Get(cursor, loaded->eventDoorbellHigh, sizeof(loaded->eventDoorbellHigh));
 
-    for (ChannelState& channel : device.channels)
+    for (ChannelState& channel : loaded->channels)
     {
         channel.running = StateBlob::GetU32(cursor) != 0;
         channel.readPointer = StateBlob::GetU64(cursor);
@@ -968,7 +995,9 @@ bool Mhi::RestoreState(StateBlob::Cursor& cursor)
 
         const Types::U64 count = StateBlob::GetU64(cursor);
 
-        for (Types::U64 index = 0; index < count && !cursor.failed && index < MAX_PENDING_PACKETS; ++index)
+        if (cursor.failed || count > MAX_PENDING_PACKETS) return false;
+
+        for (Types::U64 index = 0; index < count && !cursor.failed; ++index)
         {
             std::vector<Types::U8> packet;
 
@@ -976,5 +1005,8 @@ bool Mhi::RestoreState(StateBlob::Cursor& cursor)
         }
     }
 
-    return !cursor.failed;
+    if (cursor.failed) return false;
+
+    gDevice = std::move(*loaded);
+    return true;
 }
