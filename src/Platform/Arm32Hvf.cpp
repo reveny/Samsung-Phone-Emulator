@@ -52,7 +52,7 @@ void Arm32Hvf::RestoreThread(const Arm32Hvf::ThreadState& source)
     gEntryAddress = source.entryAddress;
     gGuestDebugControl = source.guestDebugControl;
     std::memcpy(gGuestBreakpoints, source.guestBreakpoints, sizeof(gGuestBreakpoints));
-    gReturnCount = source.returnCount;
+    gReturnCount = source.returnCount <= 4 ? source.returnCount : 0;
     gSavedStateValid = source.savedStateValid;
     gArm = source.arm;
     gArm.fetchWindow.valid = false;

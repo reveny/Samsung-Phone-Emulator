@@ -3,6 +3,7 @@
 #include "Crypto.hpp"
 #include "Log.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -71,7 +72,9 @@ static bool LoadEntries(Walk& walk)
     const Types::U32 entryCount = Little32(header + 80);
     const Types::U32 entryBytes = Little32(header + 84);
 
-    if (entryBytes != VerifiedBoot::GPT_ENTRY_BYTES || entryCount > VerifiedBoot::GPT_MAX_ENTRIES) return false;
+    if (entryBytes != VerifiedBoot::GPT_ENTRY_BYTES || entryCount > VerifiedBoot::GPT_MAX_ENTRIES ||
+        entriesLba > ~Types::U64(0) / VerifiedBoot::GPT_BLOCK_BYTES)
+        return false;
     if (!walk.read(entriesLba * VerifiedBoot::GPT_BLOCK_BYTES, walk.entries, Types::U64(entryCount) * entryBytes)) return false;
 
     walk.entryCount = entryCount;
@@ -103,7 +106,7 @@ static bool FindPartition(const Walk& walk, const char* name, Partition& partiti
         const Types::U64 firstLba = Little64(entry + 32);
         const Types::U64 lastLba = Little64(entry + 40);
 
-        if (firstLba == 0 || lastLba < firstLba) continue;
+        if (firstLba == 0 || lastLba < firstLba || lastLba >= (~Types::U64(0) / VerifiedBoot::GPT_BLOCK_BYTES)) continue;
         if (!EntryNameIs(entry, name)) continue;
 
         partition.start = firstLba * VerifiedBoot::GPT_BLOCK_BYTES;
@@ -154,14 +157,16 @@ static Types::U32 ParsePatchLevel(const Types::U8* text, Types::U64 length)
 
 static void ReadProperty(Walk& walk, const Types::U8* cursor, Types::U64 following)
 {
-    if (following + VerifiedBoot::DESCRIPTOR_HEADER_BYTES < VerifiedBoot::PROPERTY_DESCRIPTOR_BYTES) return;
+    const Types::U64 headerTail = VerifiedBoot::PROPERTY_DESCRIPTOR_BYTES - VerifiedBoot::DESCRIPTOR_HEADER_BYTES;
 
+    if (following < headerTail) return;
+
+    const Types::U64 bodyBytes = following - headerTail;
     const Types::U64 keyBytes = Big64(cursor + 16);
     const Types::U64 valueBytes = Big64(cursor + 24);
     const Types::U64 nameLength = std::strlen(VerifiedBoot::BOOT_SECURITY_PATCH_PROPERTY);
 
-    if (keyBytes != nameLength || keyBytes + valueBytes + 2 > following + VerifiedBoot::DESCRIPTOR_HEADER_BYTES - VerifiedBoot::PROPERTY_DESCRIPTOR_BYTES)
-        return;
+    if (keyBytes != nameLength || bodyBytes < keyBytes + 2 || valueBytes > bodyBytes - keyBytes - 2) return;
     if (std::memcmp(cursor + VerifiedBoot::PROPERTY_DESCRIPTOR_BYTES, VerifiedBoot::BOOT_SECURITY_PATCH_PROPERTY, nameLength) != 0) return;
 
     const Types::U32 level = ParsePatchLevel(cursor + VerifiedBoot::PROPERTY_DESCRIPTOR_BYTES + keyBytes + 1, valueBytes);
@@ -186,12 +191,14 @@ static bool WalkDescriptors(Walk& walk, const Types::U8* aux, Types::U64 auxByte
 
         if (tag == VerifiedBoot::DESCRIPTOR_TAG_CHAIN_PARTITION)
         {
-            if (depth != 0 || following + VerifiedBoot::DESCRIPTOR_HEADER_BYTES < VerifiedBoot::CHAIN_DESCRIPTOR_BYTES) return false;
+            const Types::U64 chainTail = VerifiedBoot::CHAIN_DESCRIPTOR_BYTES - VerifiedBoot::DESCRIPTOR_HEADER_BYTES;
+
+            if (depth != 0 || following < chainTail) return false;
 
             const Types::U32 nameBytes = Big32(cursor + 20);
 
             if (nameBytes == 0 || nameBytes >= VerifiedBoot::PARTITION_NAME_BYTES) return false;
-            if (VerifiedBoot::CHAIN_DESCRIPTOR_BYTES + nameBytes > following + VerifiedBoot::DESCRIPTOR_HEADER_BYTES) return false;
+            if (nameBytes > following - chainTail) return false;
 
             char name[VerifiedBoot::PARTITION_NAME_BYTES];
 
@@ -302,6 +309,7 @@ static bool DiskRead(Types::U64 offset, void* destination, Types::U64 length)
     {
         const ssize_t got = pread(gDiskFd, target, length, static_cast<off_t>(offset));
 
+        if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return false;
 
         target += got;
@@ -374,7 +382,7 @@ bool VerifiedBoot::IsOwnedArgument(const char* argument, Types::U64 length)
 
 bool VerifiedBoot::StripOwnedArguments(const char* source, char* destination, Types::U64 capacity)
 {
-    if (capacity == 0) return false;
+    if (destination == nullptr || capacity == 0) return false;
 
     Types::U64 written = 0;
     const char* cursor = source ? source : "";
@@ -395,7 +403,7 @@ bool VerifiedBoot::StripOwnedArguments(const char* source, char* destination, Ty
         {
             const Types::U64 separator = written == 0 ? 0 : 1;
 
-            if (written + separator + length + 1 > capacity) return false;
+            if (separator + 1 > capacity - written || length > capacity - written - separator - 1) return false;
             if (separator != 0) destination[written++] = ' ';
 
             std::memcpy(destination + written, cursor, length);
@@ -411,11 +419,13 @@ bool VerifiedBoot::StripOwnedArguments(const char* source, char* destination, Ty
 
 static bool AppendText(char* buffer, Types::U64 capacity, const char* text)
 {
+    if (buffer == nullptr || text == nullptr || capacity == 0) return false;
+
     const Types::U64 used = std::strlen(buffer);
     const Types::U64 length = std::strlen(text);
     const Types::U64 separator = used == 0 ? 0 : 1;
 
-    if (used + separator + length + 1 > capacity) return false;
+    if (used >= capacity || separator + 1 > capacity - used || length > capacity - used - separator - 1) return false;
     if (separator != 0) buffer[used] = ' ';
 
     std::memcpy(buffer + used + separator, text, length + 1);
@@ -432,7 +442,7 @@ bool VerifiedBoot::AppendArguments(char* buffer, Types::U64 capacity)
     if (!AppendText(buffer, capacity, "androidboot.warranty_bit=0")) return false;
     if (!gMeasurement.valid) return true;
 
-    char text[256];
+    char text[512];
     char digest[VerifiedBoot::DIGEST_BYTES * 2 + 1] = {};
     Types::U32 major = VerifiedBoot::ABL_AVB_MAJOR;
     Types::U32 minor = VerifiedBoot::ABL_AVB_MINOR;
@@ -446,10 +456,12 @@ bool VerifiedBoot::AppendArguments(char* buffer, Types::U64 capacity)
     for (Types::U32 index = 0; index < VerifiedBoot::DIGEST_BYTES; ++index)
         std::snprintf(digest + index * 2, 3, "%02x", gMeasurement.digest[index]);
 
-    std::snprintf(text, sizeof(text),
-                  "androidboot.vbmeta.hash_alg=sha256 androidboot.vbmeta.size=%llu androidboot.vbmeta.digest=%s "
-                  "androidboot.vbmeta.invalidate_on_error=yes androidboot.veritymode=enforcing androidboot.vbmeta.avb_version=%u.%u",
-                  static_cast<unsigned long long>(gMeasurement.totalBytes), digest, major, minor);
+    const int printed = std::snprintf(text, sizeof(text),
+                                      "androidboot.vbmeta.hash_alg=sha256 androidboot.vbmeta.size=%llu androidboot.vbmeta.digest=%s "
+                                      "androidboot.vbmeta.invalidate_on_error=yes androidboot.veritymode=enforcing androidboot.vbmeta.avb_version=%u.%u",
+                                      static_cast<unsigned long long>(gMeasurement.totalBytes), digest, major, minor);
+
+    if (printed < 0 || static_cast<Types::U64>(printed) >= sizeof(text)) return false;
 
     return AppendText(buffer, capacity, text);
 }

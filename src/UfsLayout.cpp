@@ -254,7 +254,9 @@ Types::Status UfsLayout::Build(UfsLayout::ReadFunction read)
     const Types::U32 entryCount = Load32(header + 80);
     const Types::U32 entryBytes = Load32(header + 84);
 
-    if (entryBytes != UfsLayout::ENTRY_BYTES || entryCount > UfsLayout::MAX_PARTITIONS) return Types::Status::Unsupported;
+    if (entryBytes != UfsLayout::ENTRY_BYTES || entryCount > UfsLayout::MAX_PARTITIONS ||
+        entriesLba > ~Types::U64(0) / UfsLayout::BLOCK_BYTES)
+        return Types::Status::Unsupported;
 
     Types::U8 sourceEntries[UfsLayout::MAX_PARTITIONS * UfsLayout::ENTRY_BYTES];
     if (!read(entriesLba * UfsLayout::BLOCK_BYTES, sourceEntries, static_cast<Types::U64>(entryCount) * entryBytes)) return Types::Status::Fault;
@@ -268,10 +270,12 @@ Types::Status UfsLayout::Build(UfsLayout::ReadFunction read)
         const Types::U64 lastLba = Load64(entry + 40);
 
         if (firstLba == 0 || lastLba < firstLba) continue;
+        if (lastLba >= (~Types::U64(0) / UfsLayout::BLOCK_BYTES)) return Types::Status::Unsupported;
 
         char name[UfsLayout::NAME_BYTES / 2 + 1];
         EntryName(entry, name, sizeof(name));
         current = StartingLun(name, current);
+        if (current >= UfsLayout::MAX_LUNS) return Types::Status::Unsupported;
 
         VirtualLun& lun = luns[current];
         if (lun.partitionCount >= UfsLayout::ENTRY_COUNT) return Types::Status::OutOfMemory;
@@ -342,9 +346,12 @@ void UfsLayout::MapUsage(UfsLayout::ReadFunction read)
     Types::U8 sourceEntries[UfsLayout::MAX_PARTITIONS * UfsLayout::ENTRY_BYTES];
     Types::U32 entryCount = 0;
 
+    Types::U64 entriesLba = 0;
+
     const bool valid = read && read(UfsLayout::BLOCK_BYTES, header, sizeof(header)) && std::memcmp(header, "EFI PART", 8) == 0 &&
                        Load32(header + 84) == UfsLayout::ENTRY_BYTES && (entryCount = Load32(header + 80)) <= UfsLayout::MAX_PARTITIONS &&
-                       read(Load64(header + 72) * UfsLayout::BLOCK_BYTES, sourceEntries, static_cast<Types::U64>(entryCount) * UfsLayout::ENTRY_BYTES);
+                       (entriesLba = Load64(header + 72)) <= ~Types::U64(0) / UfsLayout::BLOCK_BYTES &&
+                       read(entriesLba * UfsLayout::BLOCK_BYTES, sourceEntries, static_cast<Types::U64>(entryCount) * UfsLayout::ENTRY_BYTES);
 
     for (Types::U32 index = 0; valid && index < entryCount; ++index)
     {
@@ -352,7 +359,8 @@ void UfsLayout::MapUsage(UfsLayout::ReadFunction read)
         const Types::U64 firstLba = Load64(entry + 32);
         const Types::U64 lastLba = Load64(entry + 40);
 
-        if (firstLba == 0 || lastLba < firstLba) continue;
+        if (firstLba == 0 || lastLba < firstLba || lastLba >= (~Types::U64(0) / UfsLayout::BLOCK_BYTES)) continue;
+        if (usageCount >= UfsLayout::MAX_PARTITIONS) break;
 
         char name[UfsLayout::NAME_BYTES / 2 + 1];
         EntryName(entry, name, sizeof(name));
@@ -483,6 +491,7 @@ static const Extent* FindExtent(const VirtualLun& lun, Types::U64 block)
 static Types::U8* MetadataBlock(VirtualLun& lun, Types::U64 block)
 {
     if (block < UfsLayout::HEAD_BLOCKS) return lun.head + block * UfsLayout::BLOCK_BYTES;
+    if (lun.blockCount < UfsLayout::HEAD_BLOCKS + UfsLayout::TAIL_BLOCKS) return nullptr;
     if (block >= lun.blockCount - UfsLayout::TAIL_BLOCKS) return lun.tail + (block - (lun.blockCount - UfsLayout::TAIL_BLOCKS)) * UfsLayout::BLOCK_BYTES;
 
     return nullptr;

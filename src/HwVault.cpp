@@ -9,6 +9,7 @@
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 static constexpr Types::U8 T1_DEVICE_NAD = 0x12;
 static constexpr Types::U8 T1_HOST_NAD = 0x21;
@@ -438,6 +439,7 @@ static Types::U32 HandleWeaverRead(const Message& request, Writer& response)
     if (configured != HwVault::RESULT_OK) return configured;
     if (slot->integer >= config.slots) return GrdgError(0, STEP_WEAVER_INVALID_SLOT);
     if (key->length != config.keyBytes) return GrdgError(0, STEP_WEAVER_INVALID_LENGTH);
+    if (key->length > T1_MAX_INFORMATION - 6 || config.valueBytes >= 255) return GrdgError(0, STEP_WEAVER_INVALID_LENGTH);
 
     Types::U8 apdu[T1_MAX_INFORMATION] = { WEAVER_CLA, WEAVER_INS_READ, WEAVER_SLOT_P1, static_cast<Types::U8>(slot->integer),
                                            static_cast<Types::U8>(key->length) };
@@ -501,6 +503,8 @@ static Types::U32 HandleWeaverWrite(const Message& request, Writer& response)
     if (configured != HwVault::RESULT_OK) return configured;
     if (slot->integer >= config.slots) return GrdgError(0, STEP_WEAVER_INVALID_SLOT);
     if (key->length != config.keyBytes || value->length != config.valueBytes) return GrdgError(0, STEP_WEAVER_INVALID_LENGTH);
+    if (key->length > T1_MAX_INFORMATION - 7 || value->length > T1_MAX_INFORMATION - 7 - key->length)
+        return GrdgError(0, STEP_WEAVER_INVALID_LENGTH);
 
     const Types::U32 dataBytes = 2 + key->length + value->length;
     Types::U8 apdu[T1_MAX_INFORMATION] = { WEAVER_CLA, WEAVER_INS_WRITE, WEAVER_SLOT_P1, static_cast<Types::U8>(slot->integer),
@@ -996,9 +1000,15 @@ static Types::U32 HandleFactoryReset(const Message& request, Writer& response)
 {
     if (!gState.initialized) return GrdgError(1, STEP_SNVM_INIT);
 
+    std::vector<HwVault::Credential> previous(gStore.volatileSlots, gStore.volatileSlots + HwVault::VOLATILE_SLOTS);
+
     for (HwVault::Credential& slot : gStore.volatileSlots) std::memset(&slot, 0, sizeof(slot));
 
-    return PersistStore() ? HwVault::RESULT_OK : SeCode(SE_MEMORY_FAILURE);
+    if (PersistStore()) return HwVault::RESULT_OK;
+
+    std::memcpy(gStore.volatileSlots, previous.data(), sizeof(gStore.volatileSlots));
+
+    return SeCode(SE_MEMORY_FAILURE);
 }
 
 static Types::U32 HandleGenerateRot(const Message& request, Writer& response)

@@ -8,6 +8,8 @@ static constexpr Types::U64 CHUNK_BYTES = 0x2000000u;
 
 bool RamDump::Write(const char* path, Types::U64 base, Types::U64 size)
 {
+    if (path == nullptr || path[0] == 0 || size > ~Types::U64(0) - base) return false;
+
     std::FILE* file = std::fopen(path, "wbx");
 
     if (!file) return false;
@@ -30,6 +32,7 @@ bool RamDump::Write(const char* path, Types::U64 base, Types::U64 size)
     }
 
     if (std::fclose(file) != 0) ok = false;
+    if (!ok) std::remove(path);
 
     return ok;
 }
