@@ -7,9 +7,9 @@
 
 #include <atomic>
 
-static Types::U32 registerFile[Smmu::REGISTER_WORDS];
+static std::atomic<Types::U32> registerFile[Smmu::REGISTER_WORDS];
 
-static bool registered;
+static std::atomic<bool> registered{false};
 
 static std::atomic<Types::U64> translationsResolved{0u};
 static std::atomic<Types::U64> translationsFaulted{0u};
@@ -78,7 +78,7 @@ static Types::U32 ComposedWord(Types::U64 offset)
         if (inPage == Smmu::CB_TLBSTATUS) return 0u;
     }
 
-    return registerFile[offset / 4ull];
+    return registerFile[offset / 4ull].load(std::memory_order_relaxed);
 }
 
 static bool WordIsNeverStored(Types::U64 offset)
@@ -97,7 +97,7 @@ static Types::U64 RegisterRead(void* context, Types::U64 offset, Types::AccessSi
 {
     const Types::U64 width = AccessWidth(size);
 
-    if (offset + width > SocMap::APPS_SMMU_SIZE)
+    if (offset > SocMap::APPS_SMMU_SIZE || width > SocMap::APPS_SMMU_SIZE - offset)
     {
         status = Types::Status::Unaligned;
 
@@ -122,7 +122,7 @@ static void RegisterWrite(void* context, Types::U64 offset, Types::U64 value, Ty
 {
     const Types::U64 width = AccessWidth(size);
 
-    if (offset + width > SocMap::APPS_SMMU_SIZE)
+    if (offset > SocMap::APPS_SMMU_SIZE || width > SocMap::APPS_SMMU_SIZE - offset)
     {
         status = Types::Status::Unaligned;
 
@@ -141,12 +141,23 @@ static void RegisterWrite(void* context, Types::U64 offset, Types::U64 value, Ty
 
         if (!WordIsNeverStored(aligned))
         {
-            const Types::U64 lowMask = (1ull << (bytes * 8ull)) - 1ull;
-            const Types::U64 fieldMask = lowMask << (byteInWord * 8ull);
-            const Types::U64 current = static_cast<Types::U64>(registerFile[aligned / 4ull]);
-            const Types::U64 inserted = (payload & lowMask) << (byteInWord * 8ull);
-
-            registerFile[aligned / 4ull] = static_cast<Types::U32>((current & ~fieldMask) | inserted);
+            std::atomic<Types::U32>& word = registerFile[aligned / 4ull];
+            if (bytes == 4ull)
+            {
+                word.store(static_cast<Types::U32>(payload), std::memory_order_relaxed);
+            }
+            else
+            {
+                const Types::U64 lowMask = (1ull << (bytes * 8ull)) - 1ull;
+                const Types::U64 fieldMask = lowMask << (byteInWord * 8ull);
+                const Types::U64 inserted = (payload & lowMask) << (byteInWord * 8ull);
+                Types::U32 current = word.load(std::memory_order_relaxed);
+                Types::U32 next = 0;
+                do
+                {
+                    next = static_cast<Types::U32>((static_cast<Types::U64>(current) & ~fieldMask) | inserted);
+                } while (!word.compare_exchange_weak(current, next, std::memory_order_relaxed));
+            }
         }
 
         payload = payload >> (bytes * 8ull);
@@ -162,7 +173,7 @@ static Types::U64 ContextBankOffset(Types::U32 bank, Types::U64 inPage)
 
 static Types::U32 BankWord(Types::U32 bank, Types::U64 inPage)
 {
-    return registerFile[ContextBankOffset(bank, inPage) / 4ull];
+    return registerFile[ContextBankOffset(bank, inPage) / 4ull].load(std::memory_order_relaxed);
 }
 
 static Types::U64 BankDoubleWord(Types::U32 bank, Types::U64 inPage)
@@ -177,7 +188,7 @@ static bool ReadDescriptor(Types::U64 address, Types::U64& descriptor)
 {
     descriptor = 0;
 
-    if (!Memory::IsRam(address) || !Memory::IsRam(address + 7ull)) return false;
+    if (address > ~Types::U64(0) - 7ull || !Memory::IsRam(address) || !Memory::IsRam(address + 7ull)) return false;
 
     Types::Status status = Types::Status::Ok;
 
@@ -274,7 +285,7 @@ static Smmu::Mapping WalkStageOne(Types::U64 ttbr, Types::U32 tcr, Types::U64 io
 
 static void ResetState()
 {
-    for (Types::U64 index = 0; index < Smmu::REGISTER_WORDS; ++index) registerFile[index] = 0;
+    for (Types::U64 index = 0; index < Smmu::REGISTER_WORDS; ++index) registerFile[index].store(0, std::memory_order_relaxed);
 
     translationsResolved = 0;
     translationsFaulted = 0;
@@ -283,7 +294,7 @@ static void ResetState()
 
 Types::Status Smmu::RegisterAll()
 {
-    if (registered) return Types::Status::Ok;
+    if (registered.load(std::memory_order_acquire)) return Types::Status::Ok;
 
     ResetState();
 
@@ -298,7 +309,7 @@ Types::Status Smmu::RegisterAll()
     const Types::Status status = Mmio::Register(region);
     if (!Types::IsOk(status)) return status;
 
-    registered = true;
+    registered.store(true, std::memory_order_release);
 
     LOG_INFO(Log::Category::Device, "smmu: apps-smmu registered at 0x%llx+0x%llx with %u context banks",
              static_cast<unsigned long long>(SocMap::APPS_SMMU_BASE),
@@ -311,17 +322,17 @@ void Smmu::Shutdown()
 {
     ResetState();
 
-    registered = false;
+    registered.store(false, std::memory_order_release);
 }
 
 bool Smmu::IsRegistered()
 {
-    return registered;
+    return registered.load(std::memory_order_acquire);
 }
 
 Types::U32 Smmu::RegionCount()
 {
-    return registered ? Smmu::REGION_COUNT : 0u;
+    return registered.load(std::memory_order_acquire) ? Smmu::REGION_COUNT : 0u;
 }
 
 const char* Smmu::RegionName(Types::U32 index)
@@ -343,18 +354,18 @@ bool Smmu::RegionExtent(Types::U32 index, Types::GuestPhys& base, Types::U64& si
 
 bool Smmu::ClientPortEnabled()
 {
-    if (!registered) return false;
+    if (!registered.load(std::memory_order_acquire)) return false;
 
-    return (registerFile[Smmu::GR0_sCR0 / 4ull] & 1u) == 0u;
+    return (registerFile[Smmu::GR0_sCR0 / 4ull].load(std::memory_order_relaxed) & 1u) == 0u;
 }
 
 Types::U32 Smmu::FindContextBank(Types::U32 streamId)
 {
-    if (!registered) return Smmu::INVALID_BANK;
+    if (!registered.load(std::memory_order_acquire)) return Smmu::INVALID_BANK;
 
     for (Types::U32 group = 0; group < Smmu::STREAM_MAP_GROUPS; ++group)
     {
-        const Types::U32 smr = registerFile[(Smmu::GR0_SMR_BASE + group * 4ull) / 4ull];
+        const Types::U32 smr = registerFile[(Smmu::GR0_SMR_BASE + group * 4ull) / 4ull].load(std::memory_order_relaxed);
 
         if ((smr & Smmu::SMR_VALID) == 0u) continue;
 
@@ -363,7 +374,7 @@ Types::U32 Smmu::FindContextBank(Types::U32 streamId)
 
         if (((identifier ^ streamId) & ~mask & Smmu::SMR_ID_FIELD) != 0u) continue;
 
-        const Types::U32 s2cr = registerFile[(Smmu::GR0_S2CR_BASE + group * 4ull) / 4ull];
+        const Types::U32 s2cr = registerFile[(Smmu::GR0_S2CR_BASE + group * 4ull) / 4ull].load(std::memory_order_relaxed);
 
         if (((s2cr >> Smmu::S2CR_TYPE_SHIFT) & Smmu::S2CR_TYPE_FIELD) != Smmu::S2CR_TYPE_TRANS) continue;
 
@@ -381,7 +392,7 @@ Smmu::Mapping Smmu::TranslateBank(Types::U32 bank, Types::U64 iova, Types::Guest
 {
     physical = 0;
 
-    if (!registered) return Smmu::Mapping::NotAttached;
+    if (!registered.load(std::memory_order_acquire)) return Smmu::Mapping::NotAttached;
     if (bank >= Smmu::CONTEXT_BANK_COUNT) return Smmu::Mapping::NotAttached;
 
     const Types::U32 sctlr = BankWord(bank, Smmu::CB_SCTLR);
@@ -393,7 +404,7 @@ Smmu::Mapping Smmu::TranslateBank(Types::U32 bank, Types::U64 iova, Types::Guest
         return Smmu::Mapping::NotAttached;
     }
 
-    const Types::U32 cbar = registerFile[(Smmu::GR1_PAGE * Smmu::PAGE_BYTES + Smmu::GR1_CBAR_BASE + bank * 4ull) / 4ull];
+    const Types::U32 cbar = registerFile[(Smmu::GR1_PAGE * Smmu::PAGE_BYTES + Smmu::GR1_CBAR_BASE + bank * 4ull) / 4ull].load(std::memory_order_relaxed);
 
     if (((cbar >> Smmu::CBAR_TYPE_SHIFT) & Smmu::CBAR_TYPE_FIELD) == Smmu::CBAR_TYPE_S2_TRANS)
     {
@@ -424,7 +435,7 @@ Smmu::Mapping Smmu::TranslateStream(Types::U32 streamId, Types::U64 iova, Types:
 {
     physical = 0;
 
-    if (!registered) return Smmu::Mapping::NotAttached;
+    if (!registered.load(std::memory_order_acquire)) return Smmu::Mapping::NotAttached;
     if (!Smmu::ClientPortEnabled()) return Smmu::Mapping::NotAttached;
 
     const Types::U32 bank = Smmu::FindContextBank(streamId);
@@ -481,7 +492,8 @@ void Smmu::SaveState(Smmu::SavedState& saved)
     saved.translationsFaulted = translationsFaulted;
     saved.translationsUnattached = translationsUnattached;
 
-    for (Types::U64 index = 0; index < Smmu::REGISTER_WORDS; ++index) saved.registerFile[index] = registerFile[index];
+    for (Types::U64 index = 0; index < Smmu::REGISTER_WORDS; ++index)
+        saved.registerFile[index] = registerFile[index].load(std::memory_order_relaxed);
 }
 
 bool Smmu::RestoreState(const Smmu::SavedState& saved)
@@ -490,7 +502,8 @@ bool Smmu::RestoreState(const Smmu::SavedState& saved)
     translationsFaulted = saved.translationsFaulted;
     translationsUnattached = saved.translationsUnattached;
 
-    for (Types::U64 index = 0; index < Smmu::REGISTER_WORDS; ++index) registerFile[index] = saved.registerFile[index];
+    for (Types::U64 index = 0; index < Smmu::REGISTER_WORDS; ++index)
+        registerFile[index].store(saved.registerFile[index], std::memory_order_relaxed);
 
     return true;
 }

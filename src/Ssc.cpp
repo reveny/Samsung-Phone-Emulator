@@ -555,6 +555,8 @@ namespace
             return;
         }
 
+        if (info.rateCount == 0) return;
+
         float rate = info.rates[0];
         Protobuf::Field field;
 
@@ -563,12 +565,13 @@ namespace
             rate = Protobuf::AsFloat(field);
         }
 
-        if (rate < info.rates[0]) rate = info.rates[0];
+        if (!(rate >= info.rates[0])) rate = info.rates[0];
         if (rate > info.rates[info.rateCount - 1]) rate = info.rates[info.rateCount - 1];
 
         stream->onChange = 0;
-        stream->periodTicks = static_cast<Types::U64>(static_cast<double>(Clock::CNTFRQ_HZ) / rate);
-        stream->nextTicks = nowTicks + stream->periodTicks;
+        const Types::U64 period = static_cast<Types::U64>(static_cast<double>(Clock::CNTFRQ_HZ) / rate);
+        stream->periodTicks = period != 0 ? period : 1ull;
+        stream->nextTicks = nowTicks > ~Types::U64(0) - stream->periodTicks ? ~Types::U64(0) : nowTicks + stream->periodTicks;
 
         QueueEvent(client, SensorSuidLow(sensor), SUID_HIGH, MSG_PHYSICAL_CONFIG_EVENT, PhysicalConfig(info, rate), nowTicks);
         LOG_INFO(Log::Category::Device, "ssc: %s streaming at %.1f Hz for client %llu", info.dataType, rate,
@@ -677,8 +680,10 @@ namespace
             for (Ssc::SavedStream& stream : client.streams)
             {
                 if (!stream.active) continue;
+                if (stream.sensor >= SENSOR_COUNT) continue;
 
-                const bool due = stream.onChange ? stream.emittedSerial != state.saved.serial : stream.nextTicks <= nowTicks;
+                const bool due = stream.onChange ? stream.emittedSerial != state.saved.serial
+                                                 : (stream.nextTicks != ~Types::U64(0) && stream.nextTicks <= nowTicks);
 
                 if (!due) continue;
 
@@ -688,9 +693,17 @@ namespace
                 }
                 else
                 {
-                    stream.nextTicks += stream.periodTicks;
+                    const Types::U64 period = stream.periodTicks != 0 ? stream.periodTicks : 1ull;
+                    const Types::U64 next = stream.nextTicks > ~Types::U64(0) - period ? ~Types::U64(0) : stream.nextTicks + period;
 
-                    if (stream.nextTicks + stream.periodTicks < nowTicks) stream.nextTicks = nowTicks + stream.periodTicks;
+                    if (next < nowTicks && nowTicks - next > period)
+                    {
+                        stream.nextTicks = nowTicks > ~Types::U64(0) - period ? ~Types::U64(0) : nowTicks + period;
+                    }
+                    else
+                    {
+                        stream.nextTicks = next;
+                    }
                 }
 
                 Protobuf::Buffer event;
@@ -722,6 +735,8 @@ void Ssc::Reset()
 bool Ssc::HandleRequest(Types::U32 node, Types::U32 port, const Types::U8* message, Types::U32 length, Types::U64 nowTicks)
 {
     std::lock_guard<std::recursive_mutex> guard(gLock);
+
+    if (!message && length != 0) return false;
 
     Qmi::Header header = {};
 
@@ -834,7 +849,20 @@ bool Ssc::RestoreState(const SavedState& state)
 {
     std::lock_guard<std::recursive_mutex> guard(gLock);
 
+    for (const Ssc::SavedClient& client : state.clients)
+    {
+        if (client.active == 0) continue;
+
+        for (const Ssc::SavedStream& stream : client.streams)
+        {
+            if (stream.active == 0) continue;
+            if (stream.sensor >= SENSOR_COUNT) return false;
+            if (stream.onChange == 0 && stream.periodTicks == 0) return false;
+        }
+    }
+
     Current().saved = state;
+    if (gState->saved.noise == 0) gState->saved.noise = 0x2545F4914F6CDD1Dull;
     gState->queueHead = 0;
     gState->queueCount = 0;
     return true;

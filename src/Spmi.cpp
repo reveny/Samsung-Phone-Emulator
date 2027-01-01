@@ -190,6 +190,20 @@ static void BuildApidMapLocked()
     }
 }
 
+static Types::U16 ApidToPpidLocked(Types::U32 apid)
+{
+    if (apid >= Spmi::MAX_CHANNELS) return 0;
+
+    return state.apidPpid[apid];
+}
+
+static Types::U16 PpidToApidLocked(Types::U16 ppid)
+{
+    if (ppid >= Spmi::PPID_COUNT) return Spmi::APID_INVALID;
+
+    return state.ppidApid[ppid];
+}
+
 static void RebuildPpidLookupLocked()
 {
     for (Types::U32 index = 0; index < Spmi::PPID_COUNT; ++index)
@@ -202,6 +216,7 @@ static void RebuildPpidLookupLocked()
         if (state.apidMap[apid] == 0) continue;
 
         const Types::U16 ppid = state.apidPpid[apid];
+        if (ppid >= Spmi::PPID_COUNT) continue;
         if (state.ppidApid[ppid] == Spmi::APID_INVALID) state.ppidApid[ppid] = static_cast<Types::U16>(apid);
     }
 }
@@ -238,8 +253,8 @@ static void LatchPeriphIrqLocked(Types::U32 sid, Types::U32 periph, Types::U32 i
 
     regs[Spmi::QPNPINT_LATCHED_STS] = static_cast<Types::U8>(regs[Spmi::QPNPINT_LATCHED_STS] | mask);
 
-    const Types::U16 apid = Spmi::PpidToApid(Spmi::MakePpid(sid, periph));
-    if (apid == Spmi::APID_INVALID) return;
+    const Types::U16 apid = PpidToApidLocked(Spmi::MakePpid(sid, periph));
+    if (apid == Spmi::APID_INVALID || apid >= Spmi::MAX_CHANNELS) return;
 
     state.picIrqStatus[apid] |= 1u << irqId;
     state.ownerAccStatus[apid / 32] |= 1u << (apid % 32);
@@ -452,7 +467,7 @@ static void LegacyPmicWriteLocked(Types::U32 cmd, Types::U32 wdata0, Types::U32 
 
 static void PmicReadV7Locked(Types::U32 apid, Types::U32 cmd, Types::U32& rdata0, Types::U32& rdata1)
 {
-    const Types::U16 ppid = Spmi::ApidToPpid(apid);
+    const Types::U16 ppid = ApidToPpidLocked(apid);
     const Types::U32 sid = (ppid >> 8) & 0xFu;
     const Types::U32 periph = ppid & 0xFFu;
     const Types::U32 regAddr = (cmd >> Spmi::CMD_ADDR_SHIFT) & 0xFFu;
@@ -463,7 +478,7 @@ static void PmicReadV7Locked(Types::U32 apid, Types::U32 cmd, Types::U32& rdata0
 
 static void PmicWriteV7Locked(Types::U32 apid, Types::U32 cmd, Types::U32 wdata0, Types::U32 wdata1)
 {
-    const Types::U16 ppid = Spmi::ApidToPpid(apid);
+    const Types::U16 ppid = ApidToPpidLocked(apid);
     const Types::U32 sid = (ppid >> 8) & 0xFu;
     const Types::U32 periph = ppid & 0xFFu;
     const Types::U32 regAddr = (cmd >> Spmi::CMD_ADDR_SHIFT) & 0xFFu;
@@ -958,7 +973,11 @@ Irq::Line Spmi::InterruptLine()
 
 bool Spmi::InterruptPending()
 {
-    return state.irqAsserted;
+    AcquireGuard();
+    const bool pending = state.irqAsserted;
+    ReleaseGuard();
+
+    return pending;
 }
 
 Types::U64 Spmi::Read(Types::U64 offset, Types::AccessSize size, Types::Status& status)
@@ -1006,21 +1025,33 @@ Types::U16 Spmi::ApidToPpid(Types::U32 apid)
 {
     if (apid >= Spmi::MAX_CHANNELS) return 0;
 
-    return state.apidPpid[apid];
+    AcquireGuard();
+    const Types::U16 ppid = ApidToPpidLocked(apid);
+    ReleaseGuard();
+
+    return ppid;
 }
 
 Types::U16 Spmi::PpidToApid(Types::U16 ppid)
 {
     if (ppid >= Spmi::PPID_COUNT) return Spmi::APID_INVALID;
 
-    return state.ppidApid[ppid];
+    AcquireGuard();
+    const Types::U16 apid = PpidToApidLocked(ppid);
+    ReleaseGuard();
+
+    return apid;
 }
 
 Types::U8 Spmi::PeripheralRegister(Types::U32 sid, Types::U32 periph, Types::U32 reg)
 {
     if (sid >= Spmi::MAX_SLAVES || periph >= Spmi::MAX_PERIPHS || reg >= Spmi::PERIPH_SIZE) return 0;
 
-    return state.pmicRegs[sid][periph][reg];
+    AcquireGuard();
+    const Types::U8 value = state.pmicRegs[sid][periph][reg];
+    ReleaseGuard();
+
+    return value;
 }
 
 bool Spmi::SetPeripheralRegister(Types::U32 sid, Types::U32 periph, Types::U32 reg, Types::U8 value)
@@ -1078,21 +1109,33 @@ Types::U32 Spmi::AccumulatorEnable(Types::U32 apid)
 {
     if (apid >= Spmi::MAX_CHANNELS) return 0;
 
-    return state.picAccEnable[apid];
+    AcquireGuard();
+    const Types::U32 value = state.picAccEnable[apid];
+    ReleaseGuard();
+
+    return value;
 }
 
 Types::U32 Spmi::AccumulatorStatus(Types::U32 apid)
 {
     if (apid >= Spmi::MAX_CHANNELS) return 0;
 
-    return state.picIrqStatus[apid];
+    AcquireGuard();
+    const Types::U32 value = state.picIrqStatus[apid];
+    ReleaseGuard();
+
+    return value;
 }
 
 Types::U32 Spmi::OwnerAccumulator(Types::U32 word)
 {
     if (word >= Spmi::ACC_STATUS_WORDS) return 0;
 
-    return state.ownerAccStatus[word];
+    AcquireGuard();
+    const Types::U32 value = state.ownerAccStatus[word];
+    ReleaseGuard();
+
+    return value;
 }
 
 bool Spmi::SlaveIsPopulated(Types::U32 sid)
@@ -1180,6 +1223,24 @@ void Spmi::SaveState(Spmi::SavedState& saved)
 bool Spmi::RestoreState(const Spmi::SavedState& saved)
 {
     AcquireGuard();
+
+    for (Types::U32 index = 0; index < Spmi::MAX_CHANNELS; ++index)
+    {
+        if (saved.apidPpid[index] >= Spmi::PPID_COUNT)
+        {
+            ReleaseGuard();
+            return false;
+        }
+    }
+
+    for (Types::U32 index = 0; index < Spmi::PPID_COUNT; ++index)
+    {
+        if (saved.ppidApid[index] != Spmi::APID_INVALID && saved.ppidApid[index] >= Spmi::MAX_CHANNELS)
+        {
+            ReleaseGuard();
+            return false;
+        }
+    }
 
     activeConfig.rtcEpochSeconds = saved.rtcEpochSeconds;
 

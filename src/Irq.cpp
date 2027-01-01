@@ -19,6 +19,7 @@ static std::atomic<Types::U32> lineCount{0};
 static std::atomic<Irq::Sink> sink{nullptr};
 static void* sinkContext = nullptr;
 static std::atomic<bool> sinkGuard{false};
+static std::atomic<bool> allocGuard{false};
 
 static void Acquire(std::atomic<bool>& guard)
 {
@@ -44,11 +45,12 @@ static bool IsValidLine(Irq::Line line)
 
 static void Notify(Types::U32 coreIndex, Types::U32 interruptId, bool level)
 {
-    const Irq::Sink target = sink.load(std::memory_order_acquire);
-    if (!target) return;
+    if (!sink.load(std::memory_order_acquire)) return;
 
     Acquire(sinkGuard);
-    target(sinkContext, coreIndex, interruptId, level);
+    const Irq::Sink target = sink.load(std::memory_order_acquire);
+    void* context = sinkContext;
+    if (target) target(context, coreIndex, interruptId, level);
     Release(sinkGuard);
 }
 
@@ -65,6 +67,7 @@ Types::Status Irq::Initialise()
 
     sinkContext = nullptr;
     sinkGuard.store(false, std::memory_order_relaxed);
+    allocGuard.store(false, std::memory_order_relaxed);
     sink.store(nullptr, std::memory_order_release);
     lineCount.store(0, std::memory_order_release);
 
@@ -73,27 +76,43 @@ Types::Status Irq::Initialise()
 
 void Irq::Shutdown()
 {
-    sinkContext = nullptr;
-    sinkGuard.store(false, std::memory_order_relaxed);
+    Acquire(sinkGuard);
     sink.store(nullptr, std::memory_order_release);
+    sinkContext = nullptr;
+    Release(sinkGuard);
+
+    Acquire(allocGuard);
     lineCount.store(0, std::memory_order_release);
+    Release(allocGuard);
 }
 
 Types::Status Irq::SetSink(Irq::Sink newSink, void* context)
 {
     if (!newSink) return Types::Status::InvalidArgument;
-    if (sink.load(std::memory_order_acquire)) return Types::Status::Unsupported;
+
+    Acquire(sinkGuard);
+    if (sink.load(std::memory_order_relaxed))
+    {
+        Release(sinkGuard);
+        return Types::Status::Unsupported;
+    }
 
     sinkContext = context;
     sink.store(newSink, std::memory_order_release);
+    Release(sinkGuard);
 
     return Types::Status::Ok;
 }
 
 Irq::Line Irq::AllocatePrivate(Types::U32 coreIndex, Types::U32 interruptId, const char* name)
 {
+    Acquire(allocGuard);
     const Types::U32 count = lineCount.load(std::memory_order_relaxed);
-    if (count >= MAX_LINES) return Irq::INVALID_LINE;
+    if (count >= MAX_LINES)
+    {
+        Release(allocGuard);
+        return Irq::INVALID_LINE;
+    }
 
     const Irq::Line line = count + 1;
 
@@ -103,6 +122,7 @@ Irq::Line Irq::AllocatePrivate(Types::U32 coreIndex, Types::U32 interruptId, con
     lines[line].coreIndex = coreIndex;
     lines[line].name = name;
     lineCount.store(line, std::memory_order_release);
+    Release(allocGuard);
 
     return line;
 }
@@ -204,7 +224,10 @@ bool Irq::RestoreState(const Irq::SavedLine* source, Types::U32 count)
 
     for (Types::U32 index = 0; index < count; ++index)
     {
-        lines[index + 1].level.store(source[index].level != 0, std::memory_order_relaxed);
+        LineState& entry = lines[index + 1];
+        Acquire(entry.guard);
+        entry.level.store(source[index].level != 0, std::memory_order_relaxed);
+        Release(entry.guard);
     }
 
     return true;

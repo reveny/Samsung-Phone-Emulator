@@ -496,17 +496,40 @@ Types::U32 Smem::PartitionFreeCached(Types::GuestPhys partition)
     return Smem::ReadWord(partition + PART_OFFSET_FREE_CACHED);
 }
 
-static bool ReadEntry(Types::GuestPhys partition, Types::U32 offset, Smem::Entry& entry)
+static bool PartitionLimit(Types::GuestPhys partition, Types::U32& partSize)
 {
+    partSize = 0;
+
+    if (!Smem::PartitionValid(partition)) return false;
+    if (partition < activeConfig.base || partition - activeConfig.base > activeConfig.size) return false;
+
+    const Types::U64 remaining = activeConfig.size - (partition - activeConfig.base);
+    const Types::U32 size = Smem::ReadWord(partition + PART_OFFSET_SIZE);
+
+    if (size < Smem::PARTITION_HEADER_BYTES || size > remaining) return false;
+
+    partSize = size;
+    return true;
+}
+
+static bool ReadEntry(Types::GuestPhys partition, Types::U32 offset, Types::U32 limit, Smem::Entry& entry)
+{
+    if (offset > limit || limit - offset < Smem::PRIVATE_ENTRY_BYTES) return false;
+
     const Types::GuestPhys address = partition + offset;
+    if (!InRegion(address, Smem::PRIVATE_ENTRY_BYTES)) return false;
 
     if (Smem::ReadHalf(address + ENTRY_OFFSET_CANARY) != Smem::PRIVATE_CANARY) return false;
 
     const Types::U16 padHeader = Smem::ReadHalf(address + ENTRY_OFFSET_PAD_HDR);
     const Types::U16 padData = Smem::ReadHalf(address + ENTRY_OFFSET_PAD_DATA);
+    const Types::U32 size = Smem::ReadWord(address + ENTRY_OFFSET_SIZE);
+    const Types::U64 stride = static_cast<Types::U64>(Smem::PRIVATE_ENTRY_BYTES) + padHeader + size;
+
+    if (stride > limit - offset) return false;
 
     entry.item = Smem::ReadHalf(address + ENTRY_OFFSET_ITEM);
-    entry.size = Smem::ReadWord(address + ENTRY_OFFSET_SIZE);
+    entry.size = size;
     entry.reportedSize = entry.size >= padData ? entry.size - padData : 0;
     entry.entryOffset = offset;
     entry.dataAddress = address + Smem::PRIVATE_ENTRY_BYTES + padHeader;
@@ -514,37 +537,42 @@ static bool ReadEntry(Types::GuestPhys partition, Types::U32 offset, Smem::Entry
     return true;
 }
 
-static Types::U32 EntryStride(Types::GuestPhys partition, Types::U32 offset)
+static Types::U64 EntryStride(Types::GuestPhys partition, Types::U32 offset)
 {
     const Types::GuestPhys address = partition + offset;
     const Types::U16 padHeader = Smem::ReadHalf(address + ENTRY_OFFSET_PAD_HDR);
     const Types::U32 size = Smem::ReadWord(address + ENTRY_OFFSET_SIZE);
 
-    return Smem::PRIVATE_ENTRY_BYTES + padHeader + size;
+    return static_cast<Types::U64>(Smem::PRIVATE_ENTRY_BYTES) + padHeader + size;
 }
 
 Types::U32 Smem::WalkPartition(Types::GuestPhys partition, Smem::Entry* entries, Types::U32 maxEntries)
 {
-    if (!Smem::PartitionValid(partition)) return 0;
+    Types::U32 partSize = 0;
+    if (!PartitionLimit(partition, partSize)) return 0;
 
     const Types::U32 freeUncached = Smem::ReadWord(partition + PART_OFFSET_FREE_UNCACHED);
+    if (freeUncached < Smem::PARTITION_HEADER_BYTES || freeUncached > partSize) return 0;
+
     Types::U32 offset = Smem::PARTITION_HEADER_BYTES;
     Types::U32 found = 0;
 
-    while (offset + Smem::PRIVATE_ENTRY_BYTES <= freeUncached && found < Smem::MAX_WALK_ENTRIES)
+    while (offset <= freeUncached && freeUncached - offset >= Smem::PRIVATE_ENTRY_BYTES && found < Smem::MAX_WALK_ENTRIES)
     {
         Smem::Entry entry = {};
 
-        if (!ReadEntry(partition, offset, entry)) break;
+        if (!ReadEntry(partition, offset, freeUncached, entry)) break;
 
-        const Types::U32 stride = EntryStride(partition, offset);
+        const Types::U64 stride = EntryStride(partition, offset);
 
-        if (stride <= Smem::PRIVATE_ENTRY_BYTES && entry.size == 0) break;
+        if (stride < Smem::PRIVATE_ENTRY_BYTES || (stride == Smem::PRIVATE_ENTRY_BYTES && entry.size == 0) ||
+            stride > freeUncached - offset)
+            break;
 
         if (entries && found < maxEntries) entries[found] = entry;
 
         ++found;
-        offset += stride;
+        offset += static_cast<Types::U32>(stride);
     }
 
     return found;
@@ -552,16 +580,20 @@ Types::U32 Smem::WalkPartition(Types::GuestPhys partition, Smem::Entry* entries,
 
 bool Smem::FindItem(Types::GuestPhys partition, Types::U16 item, Smem::Entry& entry)
 {
-    if (!Smem::PartitionValid(partition)) return false;
+    Types::U32 partSize = 0;
+    if (!PartitionLimit(partition, partSize)) return false;
 
     const Types::U32 freeUncached = Smem::ReadWord(partition + PART_OFFSET_FREE_UNCACHED);
-    Types::U32 offset = Smem::PARTITION_HEADER_BYTES;
+    if (freeUncached < Smem::PARTITION_HEADER_BYTES || freeUncached > partSize) return false;
 
-    while (offset + Smem::PRIVATE_ENTRY_BYTES <= freeUncached)
+    Types::U32 offset = Smem::PARTITION_HEADER_BYTES;
+    Types::U32 visited = 0;
+
+    while (offset <= freeUncached && freeUncached - offset >= Smem::PRIVATE_ENTRY_BYTES && visited < Smem::MAX_WALK_ENTRIES)
     {
         Smem::Entry candidate = {};
 
-        if (!ReadEntry(partition, offset, candidate)) return false;
+        if (!ReadEntry(partition, offset, freeUncached, candidate)) return false;
 
         if (candidate.item == item)
         {
@@ -569,11 +601,14 @@ bool Smem::FindItem(Types::GuestPhys partition, Types::U16 item, Smem::Entry& en
             return true;
         }
 
-        const Types::U32 stride = EntryStride(partition, offset);
+        const Types::U64 stride = EntryStride(partition, offset);
 
-        if (stride <= Smem::PRIVATE_ENTRY_BYTES && candidate.size == 0) return false;
+        if (stride < Smem::PRIVATE_ENTRY_BYTES || (stride == Smem::PRIVATE_ENTRY_BYTES && candidate.size == 0) ||
+            stride > freeUncached - offset)
+            return false;
 
-        offset += stride;
+        ++visited;
+        offset += static_cast<Types::U32>(stride);
     }
 
     return false;
@@ -581,15 +616,19 @@ bool Smem::FindItem(Types::GuestPhys partition, Types::U16 item, Smem::Entry& en
 
 bool Smem::AllocateItem(Types::GuestPhys partition, Types::U16 item, Types::U32 size, Smem::Entry& entry)
 {
-    if (!Smem::PartitionValid(partition)) return false;
-    if (size == 0) return false;
+    Types::U32 partSize = 0;
+    if (!PartitionLimit(partition, partSize)) return false;
+    if (size == 0 || size > 0xFFFFFFF0u) return false;
     if (Smem::FindItem(partition, item, entry)) return true;
 
     const Types::U32 freeUncached = Smem::ReadWord(partition + PART_OFFSET_FREE_UNCACHED);
     const Types::U32 freeCached = Smem::ReadWord(partition + PART_OFFSET_FREE_CACHED);
-    const Types::U32 aligned = AlignUpTo(size, 8u);
+    if (freeUncached < Smem::PARTITION_HEADER_BYTES || freeCached > partSize || freeUncached > freeCached) return false;
 
-    if (freeUncached + Smem::PRIVATE_ENTRY_BYTES + aligned > freeCached)
+    const Types::U32 aligned = AlignUpTo(size, 8u);
+    const Types::U64 needed = static_cast<Types::U64>(Smem::PRIVATE_ENTRY_BYTES) + aligned;
+
+    if (needed > static_cast<Types::U64>(freeCached - freeUncached))
     {
         ++partitionFullEvents;
         LOG_WARN(Log::Category::Device, "smem: partition full, cannot add item %u of %u bytes (free=%u limit=%u)",
@@ -597,16 +636,17 @@ bool Smem::AllocateItem(Types::GuestPhys partition, Types::U16 item, Types::U32 
         return false;
     }
 
-    WriteEntryHeader(partition + freeUncached, item, aligned);
-    Smem::WriteHalf(partition + freeUncached + ENTRY_OFFSET_PAD_DATA, static_cast<Types::U16>(aligned - size));
-    Smem::FillBytes(partition + freeUncached + Smem::PRIVATE_ENTRY_BYTES, 0, aligned);
-    Smem::WriteWord(partition + PART_OFFSET_FREE_UNCACHED, freeUncached + Smem::PRIVATE_ENTRY_BYTES + aligned);
+    const Types::GuestPhys headerAddress = partition + freeUncached;
+    WriteEntryHeader(headerAddress, item, aligned);
+    if (!Smem::WriteHalf(headerAddress + ENTRY_OFFSET_PAD_DATA, static_cast<Types::U16>(aligned - size))) return false;
+    if (!Smem::FillBytes(headerAddress + Smem::PRIVATE_ENTRY_BYTES, 0, aligned)) return false;
+    if (!Smem::WriteWord(partition + PART_OFFSET_FREE_UNCACHED, freeUncached + static_cast<Types::U32>(needed))) return false;
 
     entry.item = item;
     entry.size = aligned;
     entry.reportedSize = size;
     entry.entryOffset = freeUncached;
-    entry.dataAddress = partition + freeUncached + Smem::PRIVATE_ENTRY_BYTES;
+    entry.dataAddress = headerAddress + Smem::PRIVATE_ENTRY_BYTES;
 
     return true;
 }

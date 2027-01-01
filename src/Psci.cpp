@@ -17,22 +17,28 @@ static constexpr Types::U64 RANDOM_MULTIPLIER = 0x2545F4914F6CDD1DULL;
 static constexpr Types::U32 TRNG_WORDS = 3;
 static constexpr Types::U32 BITS_PER_WORD = 64;
 
-static Types::U64 gRandomState = RANDOM_SEED;
-static Types::U64 gCallCount = 0;
-static Types::U64 gLastFunctionId = 0;
+static std::atomic<Types::U64> gRandomState{RANDOM_SEED};
+static std::atomic<Types::U64> gCallCount{0};
+static std::atomic<Types::U64> gLastFunctionId{0};
 static std::atomic<bool> gResetRequested{false};
 
 static Types::U64 NextRandom()
 {
-    Types::U64 value = gRandomState;
+    Types::U64 current = gRandomState.load(std::memory_order_relaxed);
 
-    value ^= value >> 12;
-    value ^= value << 25;
-    value ^= value >> 27;
+    while (true)
+    {
+        Types::U64 value = current != 0 ? current : RANDOM_SEED;
 
-    gRandomState = value;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
 
-    return value * RANDOM_MULTIPLIER;
+        if (gRandomState.compare_exchange_weak(current, value, std::memory_order_relaxed))
+        {
+            return value * RANDOM_MULTIPLIER;
+        }
+    }
 }
 
 static Types::U64 SignExtendResult(Types::I32 value)
@@ -86,9 +92,12 @@ static bool ServiceTrng(CpuState::Core& core, Types::U64 functionId, Types::U64 
 
     if (functionId != Psci::FN_TRNG_RND_32 && functionId != Psci::FN_TRNG_RND_64) return false;
 
-    const Types::U64 bitCount = argument1;
+    const bool is32 = (functionId == Psci::FN_TRNG_RND_32);
+    const Types::U64 bitsPerWord = is32 ? 32u : BITS_PER_WORD;
+    const Types::U64 maxBits = TRNG_WORDS * bitsPerWord;
+    const Types::U64 bitCount = is32 ? (argument1 & 0xFFFFFFFFULL) : argument1;
 
-    if (bitCount > Psci::TRNG_MAX_BITS)
+    if (bitCount == 0 || bitCount > maxBits)
     {
         SetResult(core, Psci::RET_INVALID_PARAMETERS);
         return true;
@@ -98,13 +107,13 @@ static bool ServiceTrng(CpuState::Core& core, Types::U64 functionId, Types::U64 
 
     for (Types::U32 index = 0; index < TRNG_WORDS; ++index)
     {
-        bits[index] = NextRandom();
+        bits[index] = is32 ? (NextRandom() & 0xFFFFFFFFULL) : NextRandom();
     }
 
-    if (bitCount < Psci::TRNG_MAX_BITS)
+    if (bitCount < maxBits)
     {
-        const Types::U32 partial = static_cast<Types::U32>(bitCount % BITS_PER_WORD);
-        const Types::U32 whole = static_cast<Types::U32>(bitCount / BITS_PER_WORD);
+        const Types::U32 partial = static_cast<Types::U32>(bitCount % bitsPerWord);
+        const Types::U32 whole = static_cast<Types::U32>(bitCount / bitsPerWord);
 
         for (Types::U32 index = whole + (partial != 0 ? 1u : 0u); index < TRNG_WORDS; ++index)
         {
@@ -187,18 +196,20 @@ static void ServiceStop(CpuState::Core& core, const char* name)
 
 Types::Status Psci::Initialise()
 {
-    gRandomState = RANDOM_SEED;
-    gCallCount = 0;
-    gLastFunctionId = 0;
+    gRandomState.store(RANDOM_SEED, std::memory_order_relaxed);
+    gCallCount.store(0, std::memory_order_relaxed);
+    gLastFunctionId.store(0, std::memory_order_relaxed);
+    gResetRequested.store(false, std::memory_order_relaxed);
 
     return Types::Status::Ok;
 }
 
 void Psci::Shutdown()
 {
-    gRandomState = RANDOM_SEED;
-    gCallCount = 0;
-    gLastFunctionId = 0;
+    gRandomState.store(RANDOM_SEED, std::memory_order_relaxed);
+    gCallCount.store(0, std::memory_order_relaxed);
+    gLastFunctionId.store(0, std::memory_order_relaxed);
+    gResetRequested.store(false, std::memory_order_relaxed);
 }
 
 bool Psci::Owns(Types::U64 functionId)
@@ -262,8 +273,8 @@ bool Psci::Service(CpuState::Core& core)
     const Types::U64 argument2 = core.x[2];
     const Types::U64 argument3 = core.x[3];
 
-    gCallCount += 1;
-    gLastFunctionId = functionId;
+    gCallCount.fetch_add(1, std::memory_order_relaxed);
+    gLastFunctionId.store(functionId, std::memory_order_relaxed);
 
     LOG_DEBUG(Log::Category::Smc, "psci: core %u call 0x%08llx args 0x%llx 0x%llx 0x%llx", core.coreIndex,
               static_cast<unsigned long long>(functionId), static_cast<unsigned long long>(argument1),
@@ -334,12 +345,12 @@ bool Psci::Service(CpuState::Core& core)
 
 Types::U64 Psci::CallCount()
 {
-    return gCallCount;
+    return gCallCount.load(std::memory_order_relaxed);
 }
 
 Types::U64 Psci::LastFunctionId()
 {
-    return gLastFunctionId;
+    return gLastFunctionId.load(std::memory_order_relaxed);
 }
 
 bool Psci::ResetRequested()
@@ -354,14 +365,14 @@ void Psci::ClearResetRequest()
 
 void Psci::SaveState(Psci::SavedState& state)
 {
-    state.randomState = gRandomState;
-    state.callCount = gCallCount;
-    state.lastFunctionId = gLastFunctionId;
+    state.randomState = gRandomState.load(std::memory_order_relaxed);
+    state.callCount = gCallCount.load(std::memory_order_relaxed);
+    state.lastFunctionId = gLastFunctionId.load(std::memory_order_relaxed);
 }
 
 void Psci::RestoreState(const Psci::SavedState& state)
 {
-    gRandomState = state.randomState;
-    gCallCount = state.callCount;
-    gLastFunctionId = state.lastFunctionId;
+    gRandomState.store(state.randomState != 0 ? state.randomState : RANDOM_SEED, std::memory_order_relaxed);
+    gCallCount.store(state.callCount, std::memory_order_relaxed);
+    gLastFunctionId.store(state.lastFunctionId, std::memory_order_relaxed);
 }
