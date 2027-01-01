@@ -9,7 +9,11 @@
 
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
+
+static constexpr Types::U32 MAX_IB_CHAINS = 1024u;
+static constexpr Types::U32 MAX_SUBMISSION_PACKETS = 1u << 22;
 
 struct Walker
 {
@@ -75,7 +79,8 @@ static const char* const ISSUE_NAMES[GpuExec::ISSUE_COUNT] = {
     "unmodelled register read", "memory fault", "unsupported compute", "register out of range",
 };
 
-static std::unique_ptr<GpuExec::Context> contexts[GpuExec::CONTEXT_SLOTS];
+static std::mutex contextMutex;
+static std::shared_ptr<GpuExec::Context> contexts[GpuExec::CONTEXT_SLOTS];
 static std::unique_ptr<Types::U8[]> gmem;
 static GpuExec::Handlers observer;
 static bool pipelineEnabled = true;
@@ -140,7 +145,8 @@ static Types::U32 ReadRegister(Walker& walker, Types::U32 reg)
 }
 
 static void RunBuffer(Walker& walker, Types::U64 iova, Types::U32 dwords, Types::U32 depth);
-static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords, Types::U32 depth);
+static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords, Types::U32 depth,
+                     Types::U64* chainIova = nullptr, Types::U32* chainDwords = nullptr);
 
 static void RunGroups(Walker& walker, Types::U32 depth)
 {
@@ -305,6 +311,13 @@ static void LoadUbos(Walker& walker, const Types::U32* words, Types::U32 count, 
     }
     else if (source == 2u)
     {
+        if (count < 3u)
+        {
+            Report(walker, GpuExec::Issue::MalformedPacket, words[0]);
+
+            return;
+        }
+
         const Types::U64 address = Join(words[1] & ~3u, words[2]);
 
         if (!GpuMetal::Read(*walker.space, address, descriptors, static_cast<Types::U64>(units) * 8ull))
@@ -373,6 +386,13 @@ static void LoadState(Walker& walker, const Types::U32* words, Types::U32 count)
 
     if (source == 2u)
     {
+        if (count < 3u)
+        {
+            Report(walker, GpuExec::Issue::MalformedPacket, control);
+
+            return;
+        }
+
         const Types::U64 address = Join(words[1] & ~3u, words[2]);
 
         if (!GpuMetal::Read(*walker.space, address, destination, static_cast<Types::U64>(dwords) * 4ull))
@@ -450,6 +470,15 @@ static void EventWrite(Walker& walker, const Types::U32* words, Types::U32 count
     }
     else if (source == 4u && count >= 5u)
     {
+        if (words[4] > GpuExec::REGISTER_COUNT)
+        {
+            Report(walker, GpuExec::Issue::MalformedPacket, control);
+
+            return;
+        }
+
+        values.reserve(words[4]);
+
         for (Types::U32 index = 0; index < words[4]; ++index) values.push_back(ReadRegister(walker, words[3] + index));
     }
     else
@@ -1100,8 +1129,22 @@ static void RunDrawTable(Walker& walker, const Types::U32* words, Types::U32 cou
         return;
     }
 
+    if (depth >= GpuExec::MAX_DEPTH)
+    {
+        Report(walker, GpuExec::Issue::DepthOverflow, depth + 1u);
+
+        return;
+    }
+
     for (Types::U32 entry = 0; entry < entries; ++entry)
     {
+        if (walker.result->packets >= MAX_SUBMISSION_PACKETS)
+        {
+            Report(walker, GpuExec::Issue::DepthOverflow, walker.result->packets);
+
+            break;
+        }
+
         RunBuffer(walker, base + static_cast<Types::U64>(entry) * stride * 4u, stride, depth + 1u);
     }
 }
@@ -1142,20 +1185,46 @@ static void RunBuffer(Walker& walker, Types::U64 iova, Types::U32 dwords, Types:
         return;
     }
 
-    if (dwords > GpuExec::MAX_IB_DWORDS) dwords = GpuExec::MAX_IB_DWORDS;
+    Types::U32 chains = 0u;
 
-    std::vector<Types::U32> words(dwords);
-
-    if (!GpuMemory::Read(*walker.space, iova, words.data(), static_cast<Types::U64>(dwords) * 4ull))
+    while (iova != 0ull && dwords != 0u)
     {
-        Report(walker, GpuExec::Issue::UnreadableBuffer, static_cast<Types::U32>(iova));
+        if (walker.result->packets >= MAX_SUBMISSION_PACKETS)
+        {
+            Report(walker, GpuExec::Issue::DepthOverflow, walker.result->packets);
 
-        return;
+            return;
+        }
+
+        if (chains >= MAX_IB_CHAINS)
+        {
+            Report(walker, GpuExec::Issue::DepthOverflow, chains);
+
+            return;
+        }
+
+        if (dwords > GpuExec::MAX_IB_DWORDS) dwords = GpuExec::MAX_IB_DWORDS;
+
+        std::vector<Types::U32> words(dwords);
+
+        if (!GpuMemory::Read(*walker.space, iova, words.data(), static_cast<Types::U64>(dwords) * 4ull))
+        {
+            Report(walker, GpuExec::Issue::UnreadableBuffer, static_cast<Types::U32>(iova));
+
+            return;
+        }
+
+        if (depth > walker.result->maxDepth) walker.result->maxDepth = depth;
+
+        Types::U64 nextIova = 0ull;
+        Types::U32 nextDwords = 0u;
+
+        if (!RunWords(walker, words.data(), dwords, depth, &nextIova, &nextDwords)) return;
+
+        iova = nextIova;
+        dwords = nextDwords;
+        ++chains;
     }
-
-    if (depth > walker.result->maxDepth) walker.result->maxDepth = depth;
-
-    RunWords(walker, words.data(), dwords, depth);
 }
 
 static Types::U32 BodyUntilEndBin(const Types::U32* body, Types::U32 available)
@@ -1182,7 +1251,7 @@ static Types::U32 BodyUntilEndBin(const Types::U32* body, Types::U32 available)
 }
 
 static bool RunBins(Walker& walker, const Types::U32* payload, Types::U32 count, const Types::U32* body, Types::U32 available,
-                    Types::U32 depth, Types::U32& consumed)
+                    Types::U32 depth, Types::U32& consumed, Types::U64* chainIova, Types::U32* chainDwords)
 {
     const Types::U32 bins = payload[0];
     const Types::U64 prefix = Join(payload[1], payload[2]);
@@ -1211,6 +1280,15 @@ static bool RunBins(Walker& walker, const Types::U32* payload, Types::U32 count,
 
     if (payload[4] == 0u) consumed = BodyUntilEndBin(body, available);
 
+    if (depth >= GpuExec::MAX_DEPTH)
+    {
+        Report(walker, GpuExec::Issue::DepthOverflow, depth + 1u);
+
+        return false;
+    }
+
+    if (consumed != 0u && depth + 1u > walker.result->maxDepth) walker.result->maxDepth = depth + 1u;
+
     walker.result->bins += bins;
 
     static Types::U32 passSequence = 0u;
@@ -1221,10 +1299,17 @@ static bool RunBins(Walker& walker, const Types::U32* payload, Types::U32 count,
 
     for (Types::U32 bin = 0; bin < bins && !stopped; ++bin)
     {
+        if (walker.result->packets >= MAX_SUBMISSION_PACKETS)
+        {
+            Report(walker, GpuExec::Issue::DepthOverflow, walker.result->packets);
+
+            break;
+        }
+
         RunBuffer(walker, prefix + static_cast<Types::U64>(bin) * prefixDwords * 4ull, prefixDwords, depth + 1u);
         walker.bin = bin;
         walker.binOrdinal = 0u;
-        stopped = RunWords(walker, body, consumed, depth);
+        stopped = RunWords(walker, body, consumed, depth + 1u, chainIova, chainDwords);
 
         if (asyncCompletion) GpuMetal::Kick();
     }
@@ -1235,12 +1320,20 @@ static bool RunBins(Walker& walker, const Types::U32* payload, Types::U32 count,
     return stopped;
 }
 
-static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords, Types::U32 depth)
+static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords, Types::U32 depth,
+                     Types::U64* chainIova, Types::U32* chainDwords)
 {
     Types::U32 cursor = 0;
 
     while (cursor < dwords)
     {
+        if (walker.result->packets >= MAX_SUBMISSION_PACKETS)
+        {
+            Report(walker, GpuExec::Issue::DepthOverflow, walker.result->packets);
+
+            return false;
+        }
+
         const Types::U32 header = words[cursor];
         const Types::U32 remaining = dwords - cursor - 1u;
 
@@ -1332,7 +1425,20 @@ static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords,
                 if (count >= 3u) RunBuffer(walker, Join(payload[0], payload[1]), payload[2] & 0xFFFFFu, depth + 1u);
                 break;
             case OP_INDIRECT_BUFFER_CHAIN:
-                if (count >= 3u) RunBuffer(walker, Join(payload[0], payload[1]), payload[2] & 0xFFFFFu, depth);
+                if (count < 3u)
+                {
+                    Report(walker, GpuExec::Issue::MalformedPacket, header);
+                    return true;
+                }
+                if (chainIova != nullptr && chainDwords != nullptr)
+                {
+                    *chainIova = Join(payload[0], payload[1]);
+                    *chainDwords = payload[2] & 0xFFFFFu;
+                }
+                else
+                {
+                    RunBuffer(walker, Join(payload[0], payload[1]), payload[2] & 0xFFFFFu, depth + 1u);
+                }
                 return true;
             case OP_SET_AMBLE:
                 if (count >= 3u) RunBuffer(walker, Join(payload[0], payload[1]), payload[2] & 0xFFFFFu, depth + 1u);
@@ -1346,7 +1452,7 @@ static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords,
             {
                 Types::U32 consumed = 0;
 
-                if (RunBins(walker, payload, count, words + cursor, dwords - cursor, depth, consumed)) return true;
+                if (RunBins(walker, payload, count, words + cursor, dwords - cursor, depth, consumed, chainIova, chainDwords)) return true;
 
                 cursor += consumed;
                 break;
@@ -1437,31 +1543,50 @@ static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords,
     return false;
 }
 
-GpuExec::Context* GpuExec::ContextFor(Types::U32 context)
+static std::shared_ptr<GpuExec::Context> AcquireContext(Types::U32 context)
 {
-    if (context >= GpuExec::CONTEXT_SLOTS) return nullptr;
+    if (context >= GpuExec::CONTEXT_SLOTS) return {};
+
+    std::lock_guard<std::mutex> lock(contextMutex);
 
     if (!contexts[context])
     {
-        contexts[context].reset(new GpuExec::Context());
-        std::memset(contexts[context].get(), 0, sizeof(GpuExec::Context));
+        std::shared_ptr<GpuExec::Context> created(new GpuExec::Context());
+        std::memset(created.get(), 0, sizeof(GpuExec::Context));
+        contexts[context] = std::move(created);
     }
 
-    return contexts[context].get();
+    return contexts[context];
+}
+
+GpuExec::Context* GpuExec::ContextFor(Types::U32 context)
+{
+    return AcquireContext(context).get();
 }
 
 void GpuExec::ResetContext(Types::U32 context)
 {
     if (context >= GpuExec::CONTEXT_SLOTS) return;
 
-    contexts[context].reset();
+    std::shared_ptr<GpuExec::Context> dropped;
+
+    {
+        std::lock_guard<std::mutex> lock(contextMutex);
+        dropped = std::move(contexts[context]);
+    }
 }
 
 void GpuExec::ResetAll()
 {
     GpuMetal::Flush();
 
-    for (Types::U32 index = 0; index < GpuExec::CONTEXT_SLOTS; ++index) contexts[index].reset();
+    std::shared_ptr<GpuExec::Context> dropped[GpuExec::CONTEXT_SLOTS];
+
+    {
+        std::lock_guard<std::mutex> lock(contextMutex);
+
+        for (Types::U32 index = 0; index < GpuExec::CONTEXT_SLOTS; ++index) dropped[index] = std::move(contexts[index]);
+    }
 
     if (gmem) std::memset(gmem.get(), 0, GpuExec::GMEM_BYTES);
     if (GpuMetal::Enabled()) std::memset(GpuExec::Gmem(), 0, GpuExec::GMEM_BYTES);
@@ -1527,9 +1652,9 @@ GpuExec::Result GpuExec::Execute(Types::U32 context, const GpuMemory::Space& spa
                                  Types::U32 count, Types::U32 submission)
 {
     GpuExec::Result result = {};
-    GpuExec::Context* state = GpuExec::ContextFor(context);
+    std::shared_ptr<GpuExec::Context> state = AcquireContext(context);
 
-    if (state == nullptr) return result;
+    if (!state) return result;
 
     state->used = true;
     GpuDraw::TrimPrograms();
@@ -1543,7 +1668,7 @@ GpuExec::Result GpuExec::Execute(Types::U32 context, const GpuMemory::Space& spa
     const GpuMemory::Space combined = GpuMemory::OverlaySpace(&overlay);
 
     Walker walker;
-    walker.context = state;
+    walker.context = state.get();
     walker.space = &combined;
     walker.result = &result;
     walker.marker = 0u;

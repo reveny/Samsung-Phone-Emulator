@@ -111,10 +111,10 @@ namespace Surface
 
     struct Access
     {
-        Types::Status (*read)(void* context, Types::U64 address, void* destination, Types::U64 length);
-        Types::Status (*write)(void* context, Types::U64 address, const void* source, Types::U64 length);
-        void* context;
-        const Types::U8* (*map)(void* context, Types::U64 address, Types::U64 length);
+        Types::Status (*read)(void* context, Types::U64 address, void* destination, Types::U64 length) = nullptr;
+        Types::Status (*write)(void* context, Types::U64 address, const void* source, Types::U64 length) = nullptr;
+        void* context = nullptr;
+        const Types::U8* (*map)(void* context, Types::U64 address, Types::U64 length) = nullptr;
     };
 
     struct HostWindow

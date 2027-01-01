@@ -248,7 +248,8 @@ Types::Status DisplayOut::Capture()
     gCapturedOnce = true;
     gCaptures = gCaptures + 1u;
 
-    const Types::U64 frameBytes = Scanout::FrameBytes(gComposition);
+    const bool validGeometry = gComposition.width <= Scanout::MAX_WIDTH && gComposition.height <= Scanout::MAX_HEIGHT;
+    const Types::U64 frameBytes = validGeometry ? Scanout::FrameBytes(gComposition) : 0u;
 
     if (frameBytes > gFrameCapacity)
     {
@@ -258,7 +259,7 @@ Types::Status DisplayOut::Capture()
         gFrameCapacity = gFrame ? frameBytes : 0u;
     }
 
-    Types::Status status = Types::Status::NotFound;
+    Types::Status status = validGeometry ? Types::Status::NotFound : Types::Status::Unsupported;
 
     if (gFrame && frameBytes != 0u) status = Mdss::ReadDisplay(gComposition, gFrame, gFrameCapacity, gReport);
     if (frameBytes == 0u) std::memset(&gReport, 0, sizeof(gReport));
@@ -267,7 +268,8 @@ Types::Status DisplayOut::Capture()
 
     char file[DisplayOut::PATH_CAPACITY];
     Types::U64 hash = 0;
-    const bool composed = status == Types::Status::Ok || status == Types::Status::Unmapped || status == Types::Status::Unsupported;
+    const bool composed = validGeometry && gFrame != nullptr && frameBytes != 0u &&
+                          (status == Types::Status::Ok || status == Types::Status::Unmapped || status == Types::Status::Unsupported);
 
     std::snprintf(file, sizeof(file), "-");
 

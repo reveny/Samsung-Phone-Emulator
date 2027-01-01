@@ -1489,8 +1489,16 @@ Types::Status Surface::CopyRect(Surface::View& source, Types::U32 sourceX, Types
     if (!Types::IsOk(status)) return status;
     if (width == 0u || height == 0u) return Types::Status::Ok;
 
+    static constexpr Types::U64 MAX_COPY_STAGING_BYTES = 256ull * 1024ull * 1024ull;
     const Types::U64 rowBytes = static_cast<Types::U64>(width) * source.bytesPerPixel;
-    Types::U8* staging = static_cast<Types::U8*>(std::malloc(rowBytes * height));
+    const Types::U64 totalBytes = rowBytes * height;
+
+    if (totalBytes > MAX_COPY_STAGING_BYTES)
+    {
+        return Refuse(Types::Status::OutOfMemory, "surface copy of %ux%u exceeds staging limit", width, height);
+    }
+
+    Types::U8* staging = static_cast<Types::U8*>(std::malloc(totalBytes));
 
     if (!staging) return Refuse(Types::Status::OutOfMemory, "surface copy of %ux%u could not allocate staging", width, height);
 

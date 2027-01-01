@@ -539,20 +539,28 @@ static bool Texel(GpuTexture::Bound& bound, Types::U32 level, Types::U32 layer, 
     return true;
 }
 
+static Types::I32 FloorToIndex(float value)
+{
+    if (!std::isfinite(value)) return 0;
+
+    static constexpr double MIN_INDEX = -1073741824.0;
+    static constexpr double MAX_INDEX = 1073741824.0;
+
+    return static_cast<Types::I32>(std::clamp(std::floor(static_cast<double>(value)), MIN_INDEX, MAX_INDEX));
+}
+
 static bool FilterSlice(GpuTexture::Bound& bound, Types::U32 level, Types::U32 layer, float s, float t, bool linear, float raw[4])
 {
     const GpuTexture::Level& entry = bound.levels[level];
     const float x = bound.sampler.unnormalized ? s : s * static_cast<float>(entry.width);
     const float y = bound.sampler.unnormalized ? t : t * static_cast<float>(entry.height);
 
-    if (!linear) return Texel(bound, level, layer, static_cast<Types::I32>(std::floor(x)), static_cast<Types::I32>(std::floor(y)), raw);
+    if (!linear) return Texel(bound, level, layer, FloorToIndex(x), FloorToIndex(y), raw);
 
-    const float fx = std::floor(x - 0.5f);
-    const float fy = std::floor(y - 0.5f);
-    const float ax = x - 0.5f - fx;
-    const float ay = y - 0.5f - fy;
-    const Types::I32 ix = static_cast<Types::I32>(fx);
-    const Types::I32 iy = static_cast<Types::I32>(fy);
+    const Types::I32 ix = FloorToIndex(x - 0.5f);
+    const Types::I32 iy = FloorToIndex(y - 0.5f);
+    const float ax = std::isfinite(x) ? std::clamp(x - 0.5f - std::floor(x - 0.5f), 0.0f, 1.0f) : 0.0f;
+    const float ay = std::isfinite(y) ? std::clamp(y - 0.5f - std::floor(y - 0.5f), 0.0f, 1.0f) : 0.0f;
     float taps[4][4];
 
     if (!Texel(bound, level, layer, ix, iy, taps[0]) || !Texel(bound, level, layer, ix + 1, iy, taps[1]) ||
@@ -648,7 +656,7 @@ static bool FilterLevel(GpuTexture::Bound& bound, Types::U32 level, float s, flo
 
     if (!linear)
     {
-        const Types::I32 slice = Wrap(static_cast<Types::I32>(std::floor(z)), depth, bound.sampler.wrapR, border);
+        const Types::I32 slice = Wrap(FloorToIndex(z), depth, bound.sampler.wrapR, border);
 
         if (border)
         {
@@ -660,11 +668,11 @@ static bool FilterLevel(GpuTexture::Bound& bound, Types::U32 level, float s, flo
         return FilterSlice(bound, level, static_cast<Types::U32>(slice), s, t, false, raw);
     }
 
-    const float fz = std::floor(z - 0.5f);
-    const float az = z - 0.5f - fz;
+    const Types::I32 iz = FloorToIndex(z - 0.5f);
+    const float az = std::isfinite(z) ? std::clamp(z - 0.5f - std::floor(z - 0.5f), 0.0f, 1.0f) : 0.0f;
     bool borderNext = false;
-    const Types::I32 lower = Wrap(static_cast<Types::I32>(fz), depth, bound.sampler.wrapR, border);
-    const Types::I32 upper = Wrap(static_cast<Types::I32>(fz) + 1, depth, bound.sampler.wrapR, borderNext);
+    const Types::I32 lower = Wrap(iz, depth, bound.sampler.wrapR, border);
+    const Types::I32 upper = Wrap(iz + 1, depth, bound.sampler.wrapR, borderNext);
     float near[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float far[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
@@ -711,11 +719,13 @@ bool GpuTexture::Sample(GpuTexture::Bound& bound, float s, float t, float r, flo
     t = SaturateCoordinate(t);
     r = SaturateCoordinate(r);
 
-    const float biased = lod + bound.sampler.lodBias;
+    const float rawBiased = !std::isnan(lod) ? lod + bound.sampler.lodBias : 0.0f;
+    const float biased = std::isnan(rawBiased) ? 0.0f : rawBiased;
     const bool minifying = biased > 0.0f;
     const bool linear = minifying ? bound.sampler.minLinear : bound.sampler.magLinear;
-    const float highest = std::min(bound.sampler.maxLod, static_cast<float>(bound.levelCount - 1u));
-    const float clamped = std::max(std::min(minifying ? biased : 0.0f, highest), std::min(bound.sampler.minLod, highest));
+    const float highest = std::max(0.0f, std::min(bound.sampler.maxLod, static_cast<float>(bound.levelCount - 1u)));
+    const float lowest = std::max(0.0f, std::min(bound.sampler.minLod, highest));
+    const float clamped = std::clamp(minifying ? biased : 0.0f, lowest, highest);
     float raw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     if (bound.sampler.unnormalized || !minifying || bound.levelCount == 1u)
@@ -780,8 +790,8 @@ bool GpuTexture::Gather(GpuTexture::Bound& bound, float s, float t, float r, flo
     const GpuTexture::Level& entry = bound.levels[0];
     const float x = bound.sampler.unnormalized ? s : s * static_cast<float>(entry.width);
     const float y = bound.sampler.unnormalized ? t : t * static_cast<float>(entry.height);
-    const Types::I32 ix = static_cast<Types::I32>(std::floor(x - 0.5f));
-    const Types::I32 iy = static_cast<Types::I32>(std::floor(y - 0.5f));
+    const Types::I32 ix = FloorToIndex(x - 0.5f);
+    const Types::I32 iy = FloorToIndex(y - 0.5f);
     const Types::I32 offsets[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
 
     for (Types::U32 index = 0; index < 4u; ++index)

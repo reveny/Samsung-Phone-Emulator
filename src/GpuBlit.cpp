@@ -12,6 +12,8 @@
 #include <cstring>
 #include <vector>
 
+static constexpr Types::U64 MAX_BLIT_STAGING_BYTES = 256ull * 1024ull * 1024ull;
+
 static GpuBlit::Counters counters;
 static Types::U32 unsupportedLog;
 
@@ -241,7 +243,21 @@ static bool ResolveSamples(Surface::View& source, Surface::View& destination, Ty
                            Types::U32 y, Types::U32 width, Types::U32 height, Types::U32 samples, bool average)
 {
     const Types::U32 bytes = source.bytesPerPixel;
-    std::vector<Types::U8> gathered(static_cast<std::size_t>(width) * samples * height * bytes);
+
+    if (samples == 0u || bytes == 0u) return false;
+    if (static_cast<Types::U64>(sourceX) + width > source.desc.width / samples ||
+        static_cast<Types::U64>(sourceY) + height > source.desc.height ||
+        static_cast<Types::U64>(x) + width > destination.desc.width ||
+        static_cast<Types::U64>(y) + height > destination.desc.height)
+    {
+        return false;
+    }
+
+    const Types::U64 gatheredBytes = static_cast<Types::U64>(width) * samples * height * bytes;
+
+    if (gatheredBytes > MAX_BLIT_STAGING_BYTES) return false;
+
+    std::vector<Types::U8> gathered(static_cast<std::size_t>(gatheredBytes));
     std::vector<Types::U8> reduced(static_cast<std::size_t>(width) * height * bytes);
 
     if (!Types::IsOk(Surface::ReadPixels(source, sourceX * samples, sourceY, width * samples, height, gathered.data(),
