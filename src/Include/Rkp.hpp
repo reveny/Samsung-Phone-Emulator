@@ -36,7 +36,7 @@ namespace Rkp
     };
 
     void SaveState(SavedState& destination);
-    void RestoreState(const SavedState& source);
+    bool RestoreState(const SavedState& source);
 
     Types::Status Configure(Types::U64 address, Types::U64 size);
     void Reset();

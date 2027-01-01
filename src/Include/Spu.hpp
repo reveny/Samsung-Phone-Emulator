@@ -87,5 +87,5 @@ namespace Spu
     };
 
     void SaveState(SavedState& state);
-    void RestoreState(const SavedState& state);
+    bool RestoreState(const SavedState& state);
 }

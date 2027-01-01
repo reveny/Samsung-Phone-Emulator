@@ -50,7 +50,7 @@ namespace Kdp
 
     void Reset();
     void SaveState(SavedState& destination);
-    void RestoreState(const SavedState& source);
+    bool RestoreState(const SavedState& source);
     bool GetLayout(Layout& layout);
     Types::U32 CredentialSlotSize();
     Types::U32 SecuritySlotSize();

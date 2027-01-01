@@ -110,7 +110,7 @@ bool Keybox::DecodePem(const char* text, Types::U64 length, const char* label, T
     return Keybox::Base64Decode(body, static_cast<Types::U64>(bodyEnd - body), output, capacity, written);
 }
 
-static bool DecodePrivateKey(const char* begin, const char* end, Keybox::Key& key)
+static bool DecodePrivateKey(const char* begin, const char* end, KeyFormats::KeyType expectedType, Keybox::Key& key)
 {
     char label[32];
     const char* body = nullptr;
@@ -129,6 +129,17 @@ static bool DecodePrivateKey(const char* begin, const char* end, Keybox::Key& ke
         Types::U32 innerLength = 0;
 
         if (!KeyFormats::DecodePkcs8(decoded, decodedLength, type, curve, inner, innerLength)) return false;
+        if (type != expectedType) return false;
+
+        if (type == KeyFormats::KeyType::Ec)
+        {
+            KeyFormats::EcKey ecKey;
+
+            if (!KeyFormats::DecodeEcPrivate(inner, innerLength, true, curve, ecKey)) return false;
+
+            return KeyFormats::EncodeEcPrivate(ecKey, key.privateKey, sizeof(key.privateKey), key.privateKeyLength);
+        }
+
         if (innerLength > sizeof(key.privateKey)) return false;
 
         std::memmove(key.privateKey, inner, innerLength);
@@ -137,7 +148,9 @@ static bool DecodePrivateKey(const char* begin, const char* end, Keybox::Key& ke
         return true;
     }
 
-    if (std::strcmp(label, Keybox::PEM_EC_PRIVATE_KEY) != 0 && std::strcmp(label, Keybox::PEM_RSA_PRIVATE_KEY) != 0) return false;
+    const char* expectedLabel = expectedType == KeyFormats::KeyType::Ec ? Keybox::PEM_EC_PRIVATE_KEY : Keybox::PEM_RSA_PRIVATE_KEY;
+
+    if (std::strcmp(label, expectedLabel) != 0) return false;
 
     std::memcpy(key.privateKey, decoded, decodedLength);
     key.privateKeyLength = decodedLength;
@@ -145,12 +158,12 @@ static bool DecodePrivateKey(const char* begin, const char* end, Keybox::Key& ke
     return true;
 }
 
-static bool ParseKey(const char* begin, const char* end, Keybox::Key& key)
+static bool ParseKey(const char* begin, const char* end, KeyFormats::KeyType expectedType, Keybox::Key& key)
 {
     const char* privateStart = Find(begin, end, Keybox::PRIVATE_KEY_TAG);
     const char* privateEnd = privateStart != nullptr ? Find(privateStart, end, Keybox::PRIVATE_KEY_END_TAG) : nullptr;
 
-    if (privateEnd == nullptr || !DecodePrivateKey(privateStart, privateEnd, key)) return false;
+    if (privateEnd == nullptr || !DecodePrivateKey(privateStart, privateEnd, expectedType, key)) return false;
 
     key.certificateCount = 0;
 
@@ -221,11 +234,20 @@ bool Keybox::Parse(const char* text, Types::U64 length, Keybox::Data& data)
 
         const char* value = attribute + std::strlen(Keybox::ALGORITHM_ATTRIBUTE);
         Keybox::Key* key = nullptr;
+        KeyFormats::KeyType expectedType = KeyFormats::KeyType::Ec;
 
-        if (std::strncmp(value, Keybox::ALGORITHM_EC, std::strlen(Keybox::ALGORITHM_EC)) == 0) key = &data.ec;
-        if (std::strncmp(value, Keybox::ALGORITHM_RSA, std::strlen(Keybox::ALGORITHM_RSA)) == 0) key = &data.rsa;
+        if (std::strncmp(value, Keybox::ALGORITHM_EC, std::strlen(Keybox::ALGORITHM_EC)) == 0)
+        {
+            key = &data.ec;
+            expectedType = KeyFormats::KeyType::Ec;
+        }
+        if (std::strncmp(value, Keybox::ALGORITHM_RSA, std::strlen(Keybox::ALGORITHM_RSA)) == 0)
+        {
+            key = &data.rsa;
+            expectedType = KeyFormats::KeyType::Rsa;
+        }
 
-        if (key != nullptr && !ParseKey(start, stop, *key)) return false;
+        if (key != nullptr && !ParseKey(start, stop, expectedType, *key)) return false;
 
         cursor = stop + std::strlen(Keybox::KEY_END_TAG);
     }

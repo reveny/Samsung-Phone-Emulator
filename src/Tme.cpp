@@ -391,20 +391,29 @@ static void ServicePending()
     const Types::U32 appsCount = QueueCount(apps);
     const Types::U32 tmeCount = QueueCount(tme);
 
-    while (serviced != produced)
+    const Types::U32 pending = produced - serviced;
+
+    if (pending == 0) return;
+    if (pending > appsCount)
+    {
+        LOG_WARN(Log::Category::Device, "tme: ignoring unreasonable pending count %u (queue holds %u entries)", pending, appsCount);
+        return;
+    }
+
+    for (Types::U32 count = 0; count < pending; ++count)
     {
         const Types::U32 sequence = serviced + 1;
         const Types::U64 request = apps + Tme::APPS_ENTRIES + static_cast<Types::U64>((sequence - 1) % appsCount) * Tme::ENTRY_BYTES;
         const Types::U64 reply = tme + Tme::TME_ENTRIES + static_cast<Types::U64>((sequence - 1) % tmeCount) * Tme::ENTRY_BYTES;
 
-        serviced = sequence;
-
         if (Load32(shared, request + Tme::ENTRY_SEQUENCE) != sequence)
         {
             LOG_WARN(Log::Category::Device, "tme: request slot for sequence %u holds sequence %u", sequence,
                      Load32(shared, request + Tme::ENTRY_SEQUENCE));
-            continue;
+            break;
         }
+
+        serviced = sequence;
 
         const Types::U32 command = Load32(shared, request + Tme::ENTRY_COMMAND);
         const Types::U32 argument = Load32(shared, request + Tme::ENTRY_ARGUMENT);
@@ -512,6 +521,9 @@ bool Tme::RestoreState(const Tme::SavedState& source)
     std::memcpy(shared, source.shared, sizeof(shared));
     std::memcpy(buffer, source.buffer, sizeof(buffer));
     serviced = source.serviced;
+    authenticated = {};
+    bufferImage = {};
+    segmentContext = {};
 
     return true;
 }

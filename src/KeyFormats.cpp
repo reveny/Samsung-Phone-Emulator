@@ -87,8 +87,12 @@ bool KeyFormats::DecodeEcPrivate(const Types::U8* der, Types::U32 length, bool h
 
         if (Der::IsContext(element, 0))
         {
-            if (!ReadCurveOid(child, curve)) return false;
+            Ec::Curve innerCurve = Ec::Curve::P256;
 
+            if (!ReadCurveOid(child, innerCurve)) return false;
+            if (haveCurve && innerCurve != curve) return false;
+
+            curve = innerCurve;
             haveCurve = true;
             continue;
         }
@@ -121,9 +125,21 @@ bool KeyFormats::DecodeEcPrivate(const Types::U8* der, Types::U32 length, bool h
     std::memcpy(key.privateKey + fieldBytes - scalarLength, scalar, scalarLength);
 
     if (!Ec::ValidatePrivate(curve, key.privateKey, fieldBytes)) return false;
-    if (havePoint) return Ec::ValidatePublic(curve, key.publicPoint, Ec::PointBytes(curve));
 
-    return Ec::PublicFromPrivate(curve, key.privateKey, key.publicPoint);
+    Types::U8 derived[Ec::MAX_POINT_BYTES];
+
+    if (!Ec::PublicFromPrivate(curve, key.privateKey, derived)) return false;
+
+    if (havePoint)
+    {
+        const Types::U32 pointBytes = Ec::PointBytes(curve);
+
+        return Ec::ValidatePublic(curve, key.publicPoint, pointBytes) && std::memcmp(derived, key.publicPoint, pointBytes) == 0;
+    }
+
+    std::memcpy(key.publicPoint, derived, Ec::PointBytes(curve));
+
+    return true;
 }
 
 bool KeyFormats::EncodeRsaPrivate(const Rsa::PrivateKey& key, Types::U8* output, Types::U32 capacity, Types::U32& length)
